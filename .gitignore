@@ -1,0 +1,60 @@
+# ===========================================================================
+#  Anything below would leak personal data or secrets if it reached GitHub.
+#  Check `git status` before every push. A secret committed once is in the
+#  history forever - deleting the file later does NOT remove it.
+# ===========================================================================
+
+# --- Secrets ---
+# .env holds the database password AND the master ENCRYPTION_KEY.
+# Committing it would make every encrypted row readable by anyone with the repo,
+# which defeats the entire point of encrypting them.
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.p12
+*.pfx
+
+# --- Uploaded CVs ---
+# Encrypted, but still personal data, and still recoverable by anyone who also
+# obtained the key. Never commit them.
+uploads/
+
+# --- Output of the decryption tools ---
+# scripts/decrypt-file.js writes PLAINTEXT CVs here. This is the most sensitive
+# directory the project can produce.
+decrypted/
+
+# --- Backups ---
+# mysqldump output and uploads archives. Note that a backup taken BEFORE the
+# encryption migration contains the data in PLAINTEXT.
+backups/
+*.sql.gz
+*.dump
+before-encryption*.sql
+uploads-before-*.zip
+
+# --- Generated test fixtures ---
+# Recreate with: npm run fixtures
+test-fixtures/
+
+# --- Scratch files ---
+_*.json
+_*.txt
+*.oldkey
+*.encrypting
+*.rotating
+
+# --- Node ---
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

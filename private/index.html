@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<!--
+  index.html - the CV submission form.
+
+  IT LIVES IN private/, NOT public/. That is the whole point: express.static
+  never sees this file, so there is exactly one code path that can serve it, and
+  that path goes through requireLogin in src/server.js. Leaving it in public/
+  while adding a login gate would have produced a gate anyone could walk past by
+  requesting the file directly.
+
+  NOTE ON STRUCTURE: there is not a single inline <style> or <script> in this
+  file, and no onclick="" attributes. That is not a style preference - the
+  Content-Security-Policy set in src/server.js blocks inline code, and that
+  policy is what protects this page from cross-site scripting. Keeping CSS and
+  JS in their own files is what makes the strict policy possible.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!-- Makes the page usable on a phone instead of a zoomed-out desktop layout. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Submit Your CV</title>
+  <link rel="stylesheet" href="/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📄</text></svg>">
+</head>
+<body>
+  <main class="card">
+    <!--
+      Who is signed in, plus the way out.
+
+      You only reach this page with a valid session, so showing the address is a
+      confirmation rather than a control - but it is a useful one: it makes it
+      obvious at a glance which account you are acting as.
+    -->
+    <div class="session-bar">
+      <span class="session-bar__user" id="whoami"></span>
+      <!--
+        type="button" so it can never submit the form, and the sign-out itself is
+        a POST from form.js. A GET logout could be triggered by any
+        <img src="/auth/logout"> on any page, or by a browser prefetching a link.
+      -->
+      <button type="button" class="session-bar__signout" id="logout-btn">Sign out</button>
+    </div>
+
+    <header class="card__header">
+      <h1>Submit a CV</h1>
+      <p class="subtitle">
+        Enter the candidate's details and attach their CV. We accept PDF, DOC and
+        DOCX files up to <span id="max-size-label">5</span> MB.
+      </p>
+    </header>
+
+    <!--
+      novalidate turns OFF the browser's own validation popups so our JavaScript
+      can show consistent, friendlier messages in one place. The `required`
+      attributes stay: they still describe the form correctly to screen readers,
+      and they are a fallback if JavaScript fails to load.
+    -->
+    <form id="cv-form" novalidate>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="firstName">First name <span class="req" aria-hidden="true">*</span></label>
+          <!--
+            autocomplete="given-name" lets the browser fill this in from the
+            user's saved profile. Small thing, noticeably nicer to use.
+            maxlength mirrors the VARCHAR(80) in the database.
+          -->
+          <input type="text" id="firstName" name="firstName"
+                 autocomplete="given-name" maxlength="80" required
+                 aria-describedby="firstName-error" placeholder="Hamza">
+          <!--
+            aria-live="polite" makes a screen reader announce this message when
+            it appears, without rudely interrupting whatever it is saying.
+          -->
+          <p class="error" id="firstName-error" aria-live="polite"></p>
+        </div>
+
+        <div class="field">
+          <label for="lastName">Last name <span class="req" aria-hidden="true">*</span></label>
+          <input type="text" id="lastName" name="lastName"
+                 autocomplete="family-name" maxlength="80" required
+                 aria-describedby="lastName-error" placeholder="Tahir">
+          <p class="error" id="lastName-error" aria-live="polite"></p>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="email">Email address <span class="req" aria-hidden="true">*</span></label>
+        <!--
+          type="email" gives phone users the keyboard with @ on it, and lets the
+          browser sanity-check the shape. It is a convenience only - the real
+          validation happens in src/validators.js on the server.
+        -->
+        <input type="email" id="email" name="email"
+               autocomplete="email" maxlength="255" required
+               aria-describedby="email-error" placeholder="hamza@example.com">
+        <p class="error" id="email-error" aria-live="polite"></p>
+      </div>
+
+      <div class="field">
+        <label for="resume">Your CV / Resume <span class="req" aria-hidden="true">*</span></label>
+
+        <!--
+          A drag-and-drop zone that wraps a real <input type="file">.
+
+          The input is visually hidden but NOT display:none and NOT removed from
+          the tab order - so it still works with a keyboard and a screen reader
+          announces it properly. Hiding a file input the wrong way is a very
+          common accessibility bug.
+        -->
+        <div class="dropzone" id="dropzone" data-state="empty">
+          <input type="file" id="resume" name="resume"
+                 accept=".pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                 required aria-describedby="resume-error resume-hint">
+
+          <div class="dropzone__empty">
+            <svg class="dropzone__icon" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M12 16V4m0 0L8 8m4-4 4 4" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M3 15v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3" stroke-linecap="round"/>
+            </svg>
+            <p class="dropzone__title">Drop your CV here, or <span class="link-look">browse</span></p>
+            <p class="dropzone__hint" id="resume-hint">PDF, DOC or DOCX &middot; max 5 MB</p>
+          </div>
+
+          <div class="dropzone__filled">
+            <svg class="dropzone__file-icon" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"
+                    stroke-linejoin="round"/>
+              <path d="M14 2v6h6" stroke-linejoin="round"/>
+            </svg>
+            <div class="dropzone__file-meta">
+              <p class="dropzone__file-name" id="file-name"></p>
+              <p class="dropzone__file-size" id="file-size"></p>
+            </div>
+            <!--
+              type="button" is essential. A <button> inside a <form> defaults to
+              type="submit", so without this, clicking "remove" would submit the
+              form. A classic and very confusing bug.
+            -->
+            <button type="button" class="dropzone__remove" id="remove-file"
+                    aria-label="Remove selected file">&times;</button>
+          </div>
+        </div>
+        <p class="error" id="resume-error" aria-live="polite"></p>
+      </div>
+
+      <button type="submit" class="submit-btn" id="submit-btn">
+        <span class="submit-btn__label">Submit my CV</span>
+        <span class="submit-btn__spinner" aria-hidden="true"></span>
+      </button>
+
+      <!-- role="status" makes assistive tech announce the outcome. -->
+      <div class="result" id="result" role="status" aria-live="polite"></div>
+    </form>
+
+    <!--
+      No link to an admin panel, because there is not one. It was removed
+      deliberately - see the long note in src/server.js. Data is read with local
+      tools (npm run db:show) rather than through any web page.
+    -->
+    <footer class="card__footer">
+      <p>Encrypted with AES-256 before storage. Names, emails and files.</p>
+    </footer>
+  </main>
+
+  <script src="/js/form.js"></script>
+</body>
+</html>

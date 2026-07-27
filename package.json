@@ -1,0 +1,36 @@
+{
+  "name": "cv-collector",
+  "version": "1.0.0",
+  "description": "Resume/CV collector - candidates submit first name, last name, email and upload their CV",
+  "main": "src/server.js",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "keygen": "node scripts/keygen.js",
+    "authorize": "node scripts/authorize-user.js",
+    "key:rotate": "node scripts/rotate-key.js",
+    "db:setup": "node scripts/setup-db.js",
+    "db:show": "node scripts/show-data.js",
+    "db:check": "node scripts/check-db.js",
+    "db:reset": "node scripts/reset-data.js",
+    "db:seed": "node scripts/seed-demo.js",
+    "db:migrate-encrypt": "node scripts/migrate-encrypt.js",
+    "db:raw": "node scripts/show-raw.js",
+    "decrypt-file": "node scripts/decrypt-file.js",
+    "fixtures": "node scripts/make-fixtures.js",
+    "test:auth": "node scripts/auth-test.js",
+    "test:e2e": "node scripts/e2e-test.js"
+  },
+  "dependencies": {
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.2.1",
+    "helmet": "^8.1.0",
+    "multer": "^2.0.2",
+    "mysql2": "^3.15.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<!--
+  login.html - the admin sign-in page.
+
+  NOTE WHAT IS ABSENT: no password field, and no Google JavaScript.
+
+  There is no password because there is no password to have - identity comes
+  entirely from Google. Nothing to phish, nothing to reuse from another breach,
+  nothing to store and get wrong. The only credential is a Google account, and
+  Google handles its own multi-factor auth.
+
+  There is no Google script because we use the server-side Authorization Code
+  flow rather than the Google Identity Services button. That button needs a
+  script from accounts.google.com, which would mean loosening the
+  Content-Security-Policy that protects every page in this app from XSS. Trading
+  a real defence for a slightly prettier button is the wrong way round.
+
+  So this page is entirely static: one link to /auth/google. All the work is
+  server-side.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign in - CV Collector Admin</title>
+  <link rel="stylesheet" href="/css/login.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔐</text></svg>">
+</head>
+<body>
+  <main class="card">
+
+    <div class="lock" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="4" y="10.5" width="16" height="10.5" rx="2" stroke-linejoin="round"/>
+        <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" stroke-linecap="round"/>
+        <circle cx="12" cy="15.75" r="1.4" fill="currentColor" stroke="none"/>
+      </svg>
+    </div>
+
+    <h1>Admin sign-in</h1>
+    <p class="subtitle">
+      This area holds candidate personal data and CV files.
+      Access is limited to specifically authorised Google accounts.
+    </p>
+
+    <!--
+      role="alert" so a screen reader announces the failure immediately rather
+      than waiting for the user to navigate to it. Populated by login.js from a
+      FIXED set of codes - see that file for why arbitrary text is never echoed.
+    -->
+    <div class="alert" id="alert" role="alert"></div>
+
+    <!--
+      A plain link, not a form or a fetch. The OAuth flow is a sequence of
+      top-level browser navigations, which is exactly what a link produces.
+      rel="nofollow" keeps crawlers and link prefetchers from firing off login
+      attempts on their own.
+    -->
+    <a class="google-btn" href="/auth/google" rel="nofollow" id="signin-btn">
+      <!--
+        Google's mark, inlined as SVG rather than loaded from a Google CDN. Two
+        reasons: the CSP forbids external images, and a remote image would tell
+        Google every time someone merely LOOKS at this page.
+      -->
+      <svg class="google-btn__icon" viewBox="0 0 18 18" aria-hidden="true">
+        <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.91c1.7-1.57 2.69-3.88 2.69-6.62z"/>
+        <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.91-2.26c-.81.54-1.84.86-3.05.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.34A9 9 0 0 0 9 18z"/>
+        <path fill="#FBBC05" d="M3.97 10.72a5.41 5.41 0 0 1 0-3.44V4.94H.96a9 9 0 0 0 0 8.12l3.01-2.34z"/>
+        <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.59A9 9 0 0 0 .96 4.94l3.01 2.34C4.68 5.16 6.66 3.58 9 3.58z"/>
+      </svg>
+      <span>Continue with Google</span>
+    </a>
+
+    <p class="hint" id="hint">
+      You will be asked to choose a Google account.
+      Only pre-authorised accounts can sign in.
+    </p>
+
+    <footer class="card__footer">
+      <a href="/">&larr; Back to the CV form</a>
+    </footer>
+  </main>
+
+  <script src="/js/login.js"></script>
+</body>
+</html>
