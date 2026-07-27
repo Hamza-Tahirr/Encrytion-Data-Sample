@@ -1,28 +1,27 @@
 <!DOCTYPE html>
 <!--
-  login.html - the admin sign-in page.
+  login.html - two-step sign-in: email, then a six-digit code.
 
-  NOTE WHAT IS ABSENT: no password field, and no Google JavaScript.
+  BOTH STEPS ARE IN THIS ONE FILE, shown and hidden by login.js. Two separate
+  pages would mean a full navigation between them, and the "enter your code"
+  screen would lose its state on any refresh. One file keeps the flow in one
+  place and lets step 2 restore itself after a reload via /auth/pending.
 
-  There is no password because there is no password to have - identity comes
-  entirely from Google. Nothing to phish, nothing to reuse from another breach,
-  nothing to store and get wrong. The only credential is a Google account, and
-  Google handles its own multi-factor auth.
+  NOTE WHAT IS ABSENT: no password field. There is no password to have - the code
+  in your inbox is the credential, and it lasts ten minutes. Nothing to phish out
+  of you months later, nothing reused from another breach, nothing for us to store
+  and get wrong.
 
-  There is no Google script because we use the server-side Authorization Code
-  flow rather than the Google Identity Services button. That button needs a
-  script from accounts.google.com, which would mean loosening the
-  Content-Security-Policy that protects every page in this app from XSS. Trading
-  a real defence for a slightly prettier button is the wrong way round.
-
-  So this page is entirely static: one link to /auth/google. All the work is
-  server-side.
+  There is also not a single inline <style> or <script>, and no onclick="".
+  That is not a style preference: the Content-Security-Policy in src/server.js
+  blocks inline code, and that policy is what protects this page from XSS.
+  Keeping CSS and JS in their own files is what makes the strict policy possible.
 -->
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sign in - CV Collector Admin</title>
+  <title>Sign in - CV Collector</title>
   <link rel="stylesheet" href="/css/login.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔐</text></svg>">
 </head>
@@ -37,47 +36,96 @@
       </svg>
     </div>
 
-    <h1>Admin sign-in</h1>
-    <p class="subtitle">
-      This area holds candidate personal data and CV files.
-      Access is limited to specifically authorised Google accounts.
-    </p>
-
     <!--
-      role="alert" so a screen reader announces the failure immediately rather
-      than waiting for the user to navigate to it. Populated by login.js from a
-      FIXED set of codes - see that file for why arbitrary text is never echoed.
+      role="alert" so assistive tech announces failures immediately rather than
+      waiting for the user to navigate to them. Filled by login.js from a FIXED
+      set of messages - see that file for why arbitrary text is never rendered.
     -->
     <div class="alert" id="alert" role="alert"></div>
 
-    <!--
-      A plain link, not a form or a fetch. The OAuth flow is a sequence of
-      top-level browser navigations, which is exactly what a link produces.
-      rel="nofollow" keeps crawlers and link prefetchers from firing off login
-      attempts on their own.
-    -->
-    <a class="google-btn" href="/auth/google" rel="nofollow" id="signin-btn">
-      <!--
-        Google's mark, inlined as SVG rather than loaded from a Google CDN. Two
-        reasons: the CSP forbids external images, and a remote image would tell
-        Google every time someone merely LOOKS at this page.
-      -->
-      <svg class="google-btn__icon" viewBox="0 0 18 18" aria-hidden="true">
-        <path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.91c1.7-1.57 2.69-3.88 2.69-6.62z"/>
-        <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.91-2.26c-.81.54-1.84.86-3.05.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.34A9 9 0 0 0 9 18z"/>
-        <path fill="#FBBC05" d="M3.97 10.72a5.41 5.41 0 0 1 0-3.44V4.94H.96a9 9 0 0 0 0 8.12l3.01-2.34z"/>
-        <path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.59A9 9 0 0 0 .96 4.94l3.01 2.34C4.68 5.16 6.66 3.58 9 3.58z"/>
-      </svg>
-      <span>Continue with Google</span>
-    </a>
+    <!-- ============================================================
+         STEP 1 - the email address
+         ============================================================ -->
+    <section id="step-email">
+      <h1>Sign in</h1>
+      <p class="subtitle">
+        This area holds candidate personal data and CV files.
+        Enter your email and we will send you a six-digit code.
+      </p>
 
-    <p class="hint" id="hint">
-      You will be asked to choose a Google account.
-      Only pre-authorised accounts can sign in.
-    </p>
+      <!-- novalidate so our own messages are used instead of the browser's
+           inconsistent popups. The `required` and `type` attributes stay: they
+           describe the field correctly to screen readers and give phone users
+           the keyboard with @ on it. -->
+      <form id="email-form" novalidate>
+        <label for="email">Email address</label>
+        <input type="email" id="email" name="email"
+               autocomplete="email" maxlength="255" required
+               placeholder="you@example.com"
+               aria-describedby="email-error">
+        <p class="error" id="email-error" aria-live="polite"></p>
+
+        <button type="submit" class="primary-btn" id="send-btn">
+          <span class="primary-btn__label">Send me a code</span>
+          <span class="primary-btn__spinner" aria-hidden="true"></span>
+        </button>
+      </form>
+    </section>
+
+    <!-- ============================================================
+         STEP 2 - the code
+         hidden until step 1 succeeds, or restored on refresh
+         ============================================================ -->
+    <section id="step-code" hidden>
+      <h1>Enter your code</h1>
+      <p class="subtitle">
+        We sent a six-digit code to <strong id="sent-to"></strong>.
+        It expires in <span id="ttl-minutes">10</span> minutes.
+      </p>
+
+      <!--
+        Shown only when SMTP is not configured, so a first-time user is not left
+        waiting for an email that is never coming. login.js reveals it based on
+        /auth/status - it is never assumed.
+      -->
+      <div class="dev-notice" id="dev-notice" hidden>
+        <strong>No email configured on this server.</strong>
+        The code has been printed in the terminal running <code>npm start</code>,
+        and appended to <code>logs/login-codes.log</code>.
+      </div>
+
+      <form id="code-form" novalidate>
+        <label for="code">Six-digit code</label>
+        <!--
+          inputmode="numeric" brings up the number pad on a phone.
+          autocomplete="one-time-code" lets iOS and Android offer the code
+          straight from the SMS/email notification - a genuine convenience that
+          costs nothing.
+          pattern and maxlength keep it to six digits.
+        -->
+        <input type="text" id="code" name="code"
+               inputmode="numeric" autocomplete="one-time-code"
+               pattern="[0-9]{6}" maxlength="6" required
+               placeholder="000000" class="code-input"
+               aria-describedby="code-error">
+        <p class="error" id="code-error" aria-live="polite"></p>
+
+        <button type="submit" class="primary-btn" id="verify-btn">
+          <span class="primary-btn__label">Sign in</span>
+          <span class="primary-btn__spinner" aria-hidden="true"></span>
+        </button>
+      </form>
+
+      <div class="step-actions">
+        <!-- type="button" on both: inside a section with a form, a bare <button>
+             defaults to submit and would fire the wrong action. -->
+        <button type="button" class="link-btn" id="resend-btn">Resend code</button>
+        <button type="button" class="link-btn" id="change-email-btn">Use a different address</button>
+      </div>
+    </section>
 
     <footer class="card__footer">
-      <a href="/">&larr; Back to the CV form</a>
+      <p id="account-count"></p>
     </footer>
   </main>
 

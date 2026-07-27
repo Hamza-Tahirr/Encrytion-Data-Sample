@@ -160,13 +160,13 @@ if (!ALLOWED_EMAIL || !ALLOWED_EMAIL.includes('@')) {
  * Mint a valid session cookie.
  *
  * The suite used to send an HTTP Basic header. That is gone - the admin area now
- * requires a Google Sign-In session, and there is no password to send.
+ * requires a login session, and there is no password to send.
  *
  * So the test signs its own session token with the same key the server verifies
  * with. This is legitimate rather than a backdoor: the test process has .env, so
  * it has the key, so it can do anything the server can. It is exercising the real
  * verification path with a real token, not bypassing it - and it means the tests
- * need neither a browser nor a live Google account.
+ * need neither a browser nor a real email inbox.
  */
 function sessionCookie(email = ALLOWED_EMAIL, overrides = {}) {
   const token = cryptoModule.signSession(
@@ -912,11 +912,220 @@ async function run() {
   /* =====================================================================
    * 5. THE LOGIN GATE
    *
-   * The whole application now sits behind Google Sign-In - the CV form included.
+   * The whole application sits behind the email-code login - the CV form included.
    * These tests exercise the session layer over real HTTP; scripts/auth-test.js
-   * covers the OAuth and ID-token verification logic in isolation.
+   * covers code generation, hashing and the allowlist in isolation.
    * ================================================================== */
   section('5. The login gate');
+
+  /* --------------------------------------------------------------------
+   * 5a. THE REAL LOGIN FLOW, over HTTP, the way a browser does it.
+   *
+   * The tests further down mint a session cookie directly, which is the right
+   * way to test the twenty routes that merely need to be behind a login. These
+   * few walk the actual flow, because a gate you can only open by forging the
+   * key is not a gate anyone has proved works.
+   *
+   * NOTE: this section needs the request limits relaxed, since it asks for
+   * several codes in a few seconds. Start the server with:
+   *
+   *   $env:OTP_MAX_REQUESTS_PER_WINDOW=500
+   *   $env:OTP_RESEND_COOLDOWN_SECONDS=1
+   *   $env:RATE_LIMIT_MAX=500
+   *   npm start
+   * ------------------------------------------------------------------ */
+
+  /** A cookie jar, because the challenge and the session both ride in cookies. */
+  const browser = { jar: {} };
+
+  function browserCookieHeader() {
+    return Object.entries(browser.jar)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  function absorbCookies(response) {
+    const lines = response.headers.getSetCookie ? response.headers.getSetCookie() : [];
+    for (const line of lines) {
+      const [pair] = line.split(';');
+      const eq = pair.indexOf('=');
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      // An empty value with Max-Age=0 is a deletion.
+      if (value === '') delete browser.jar[name];
+      else browser.jar[name] = value;
+    }
+  }
+
+  async function browserPost(pathname, body) {
+    const response = await fetch(`${BASE_URL}${pathname}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: browserCookieHeader() },
+      body: JSON.stringify(body || {}),
+    });
+    absorbCookies(response);
+    const text = await response.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* not JSON */
+    }
+    return { status: response.status, body: json };
+  }
+
+  const LOGIN_CODE_LOG = path.join(config.projectRoot, 'logs', 'login-codes.log');
+
+  function codeFromLog(to) {
+    // The file only exists once a code has actually been sent. Its absence after
+    // an unauthorised request is the expected result, not an error.
+    if (!fs.existsSync(LOGIN_CODE_LOG)) return null;
+    const lines = fs.readFileSync(LOGIN_CODE_LOG, 'utf8').trim().split('\n');
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].includes(`to=${to}`)) return /code=(\d{6})/.exec(lines[i])[1];
+    }
+    return null;
+  }
+
+  /**
+   * Wait for a code to appear.
+   *
+   * The server deliberately does NOT await the send before responding - awaiting
+   * would make an authorised address measurably slower than an unauthorised one,
+   * which is the timing leak the design exists to avoid. So the response can
+   * arrive before the code is written, and the test must poll rather than assume.
+   */
+  async function waitForLoginCode(to, timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const code = codeFromLog(to);
+      if (code) return code;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return null;
+  }
+
+  await test('LOGIN FLOW: an unauthorised address gets an identical response', async () => {
+    /* THE anti-enumeration test. If the reply differed, the login form would be an
+     * oracle for the allowlist - type addresses until one is accepted - and the
+     * point of storing only an HMAC of the address would be lost. */
+    if (fs.existsSync(LOGIN_CODE_LOG)) await fsp.unlink(LOGIN_CODE_LOG);
+
+    browser.jar = {};
+    const stranger = await browserPost('/auth/request-code', { email: email('stranger') });
+    assertEqual(stranger.status, 200, 'HTTP status');
+    // Lower-cased before matching - assertContains is case-sensitive, and the
+    // message begins the sentence with a capital.
+    assertContains(
+      stranger.body.message.toLowerCase(),
+      'if that address is authorised',
+      'the wording does not claim an email was sent'
+    );
+    assertTrue(Boolean(browser.jar.cvc_challenge), 'a challenge cookie is set even so');
+
+    // And crucially: nothing was actually emailed.
+    await new Promise((r) => setTimeout(r, 700));
+    assertEqual(codeFromLog(email('stranger')), null, 'no code was generated for it');
+
+    browser.jar = {};
+    const real = await browserPost('/auth/request-code', { email: ALLOWED_EMAIL });
+    assertEqual(real.status, 200, 'HTTP status for the authorised address');
+    assertEqual(
+      real.body.message,
+      stranger.body.message,
+      'the message is byte-identical for both'
+    );
+  });
+
+  await test('LOGIN FLOW: a code arrives, and the wrong one is refused', async () => {
+    const code = await waitForLoginCode(ALLOWED_EMAIL);
+    assertTrue(/^\d{6}$/.test(code || ''), `a six-digit code was issued, got ${code}`);
+
+    const wrong = String((Number(code) + 1) % 1000000).padStart(6, '0');
+    const bad = await browserPost('/auth/verify-code', { code: wrong });
+    assertEqual(bad.status, 401, 'HTTP status');
+    assertEqual(
+      bad.body.attemptsLeft,
+      config.otp.maxAttempts - 1,
+      'the remaining attempts are reported'
+    );
+  });
+
+  await test('LOGIN FLOW: the correct code signs you in', async () => {
+    const code = await waitForLoginCode(ALLOWED_EMAIL);
+    const ok = await browserPost('/auth/verify-code', { code });
+    assertEqual(ok.status, 200, 'HTTP status');
+    assertTrue(Boolean(browser.jar.cvc_session), 'a session cookie is issued');
+    assertTrue(!browser.jar.cvc_challenge, 'the challenge cookie is cleared');
+
+    // And the app is now reachable with that cookie - no forging involved.
+    const home = await fetch(`${BASE_URL}/`, {
+      headers: { Accept: 'text/html', Cookie: browserCookieHeader() },
+    });
+    assertEqual(home.status, 200, 'the CV form is served');
+    assertContains(await home.text(), 'Submit a CV', 'it really is the form');
+  });
+
+  await test('LOGIN FLOW: the code is single-use', async () => {
+    const code = await waitForLoginCode(ALLOWED_EMAIL);
+    const replay = await browserPost('/auth/verify-code', { code });
+    assertEqual(replay.status, 401, 'replaying the code fails');
+  });
+
+  await test('LOGIN FLOW: too many wrong attempts destroys the code', async () => {
+    /* The limit the whole security argument rests on. Five attempts against a
+     * million possibilities, and on the fifth failure the code is destroyed rather
+     * than merely rejected - so an attacker cannot keep guessing. */
+    browser.jar = {};
+    await browserPost('/auth/request-code', { email: ALLOWED_EMAIL });
+    const code = await waitForLoginCode(ALLOWED_EMAIL);
+
+    let last = null;
+    for (let i = 1; i <= config.otp.maxAttempts + 1; i += 1) {
+      const wrong = String((Number(code) + i) % 1000000).padStart(6, '0');
+      last = await browserPost('/auth/verify-code', { code: wrong });
+    }
+    assertEqual(last.status, 429, 'locked out');
+    assertEqual(last.body.restart, true, 'the UI is told to start over');
+
+    // Even the CORRECT code no longer works.
+    const afterLock = await browserPost('/auth/verify-code', { code });
+    assertEqual(afterLock.status, 401, 'the correct code is dead too');
+  });
+
+  await test('LOGIN FLOW: a malformed address is refused', async () => {
+    browser.jar = {};
+    for (const bad of ['not-an-email', '', 'a@b', '@example.com']) {
+      const res = await browserPost('/auth/request-code', { email: bad });
+      assertEqual(res.status, 422, `"${bad}" should be 422, got ${res.status}`);
+    }
+  });
+
+  await test('LOGIN FLOW: verifying with no challenge cookie fails', async () => {
+    const response = await fetch(`${BASE_URL}/auth/verify-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: '123456' }),
+    });
+    assertEqual(response.status, 401, 'HTTP status');
+    const body = await response.json();
+    assertEqual(body.restart, true, 'the UI is told to start over');
+  });
+
+  await test('LOGIN FLOW: /auth/status describes the method without leaking', async () => {
+    const response = await fetch(`${BASE_URL}/auth/status`);
+    const body = await response.json();
+    assertEqual(body.loginMethod, 'email-code', 'login method');
+    assertEqual(body.codeLength, 6, 'code length');
+    assertEqual(body.maxAttempts, config.otp.maxAttempts, 'attempt cap is published');
+    const asText = JSON.stringify(body);
+    assertTrue(!asText.includes('@'), 'no address anywhere in the response');
+    assertTrue(!asText.includes(ALLOWED_EMAIL.split('@')[1]), 'not even the domain');
+  });
+
+  /* --------------------------------------------------------------------
+   * 5b. The gate itself, using minted session cookies.
+   * ------------------------------------------------------------------ */
 
   await test('The CV form page requires a session (redirects to /login)', async () => {
     const response = await fetch(`${BASE_URL}/`, {
@@ -1033,15 +1242,15 @@ async function run() {
     assertEqual(res.status, 401, 'HTTP status');
   });
 
-  await test('The short-lived OAuth cookie cannot be used as a login session', async () => {
+  await test('The short-lived login-challenge cookie cannot be used as a session', async () => {
     // Same signing key, different `purpose`. Without the purpose check, the
-    // two-minute pending-login token would work as an eight-hour session.
+    // ten-minute login-challenge token would work as an eight-hour session.
     const res = await submit({
       firstName: 'Wrong',
       lastName: 'Purpose',
       email: email('purpose'),
       fixture: 'sample-cv.pdf',
-      cookie: sessionCookie(ALLOWED_EMAIL, { claims: { purpose: 'oauth-pending' } }),
+      cookie: sessionCookie(ALLOWED_EMAIL, { claims: { purpose: 'login-challenge' } }),
     });
     assertEqual(res.status, 401, 'HTTP status');
   });
@@ -1080,7 +1289,7 @@ async function run() {
     const response = await fetch(`${BASE_URL}/login`);
     assertEqual(response.status, 200, 'HTTP status');
     const html = await response.text();
-    assertContains(html, 'Continue with Google', 'the sign-in button is present');
+    assertContains(html, 'Send me a code', 'the sign-in button is present');
     assertTrue(!html.includes('type="password"'), 'there is no password field - by design');
   });
 
@@ -1116,7 +1325,7 @@ async function run() {
 
     const cookieValue = sessionCookie().split('=')[1];
     const asText = JSON.stringify(body);
-    assertTrue(!('sub' in body), 'the Google subject id is not exposed');
+    assertTrue(!('jti' in body), 'the internal session id is not exposed');
     assertTrue(!asText.includes(cookieValue), 'the session token itself is not echoed back');
     assertTrue(!asText.includes('purpose'), 'internal session claims are not exposed');
   });
@@ -1351,8 +1560,8 @@ async function run() {
   });
 
   await test('The CSP has no unsafe-inline for scripts', async () => {
-    /* The reason there is no Google Sign-In JavaScript on the login page. Adding
-     * the GIS button would have required loosening this, and a strict script-src
+    /* The reason the login page loads no third-party script at all. A hosted
+     * sign-in widget would have required loosening this, and a strict script-src
      * is what makes XSS hard rather than merely inconvenient. */
     const response = await fetch(`${BASE_URL}/login`);
     const csp = response.headers.get('content-security-policy') || '';

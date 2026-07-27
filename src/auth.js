@@ -1,52 +1,46 @@
 /**
  * auth.js
  * ---------------------------------------------------------------------------
- * Google Sign-In, restricted to an allowlist whose contents are not readable
+ * Email login codes, restricted to an allowlist whose contents are not readable
  * anywhere in the code or configuration.
  *
  * ===========================================================================
- *  WHICH OAUTH FLOW, AND WHY
+ *  THE FLOW
  * ===========================================================================
- * We use the **Authorization Code flow** (server-side), not the Google Identity
- * Services JavaScript button.
- *
- * The GIS button is easier to bolt on, but it requires loading a script from
- * accounts.google.com into our page - which means punching a hole in the
- * Content-Security-Policy that protects the whole application from XSS. Trading
- * a real defence for a bit of convenience is the wrong way round.
- *
- * The code flow is pure server-side redirects. No third-party script runs on our
- * origin, the CSP stays strict, and the client secret never reaches the browser.
- *
- * THE FLOW:
- *   1. User clicks Sign in    -> GET  /auth/google
- *   2. We redirect to Google with state + nonce + PKCE challenge
- *   3. User picks their Google account
- *   4. Google redirects back   -> GET  /auth/google/callback?code=...&state=...
- *   5. We verify `state`, then exchange the code for tokens SERVER-TO-SERVER
- *   6. We verify the ID token's signature, issuer, audience, expiry and nonce
- *   7. We check the email against the hashed allowlist
- *   8. Allowed -> set a signed session cookie. Denied -> 403, and log it.
+ *   1. User types their email        -> POST /auth/request-code
+ *   2. If the address is authorised, a six-digit code is generated and emailed.
+ *      A signed cookie remembers which challenge this browser is answering.
+ *   3. User types the code           -> POST /auth/verify-code
+ *   4. Correct -> a signed session cookie. Wrong -> one of five attempts spent.
  *
  * ===========================================================================
- *  THE THREE PARAMETERS PEOPLE SKIP, AND WHAT EACH ONE STOPS
+ *  WHY NOT GOOGLE SIGN-IN
  * ===========================================================================
- *   state  - a random value we generate, stash in a cookie, and require to come
- *            back unchanged. Stops **CSRF on the login flow**: without it an
- *            attacker could send you a crafted callback URL containing THEIR
- *            authorization code, and you would silently end up logged in as them.
+ * This replaced an OAuth 2.0 flow. Both are defensible; the trade is worth
+ * stating rather than pretending one is simply better:
  *
- *   nonce  - a random value we put in the request and require inside the returned
- *            ID token. Stops **token replay**: an ID token captured from an
- *            earlier session cannot be re-submitted, because its nonce will not
- *            match the one we are currently expecting.
+ *   LOST by moving away from Google:
+ *     * Google's own multi-factor auth. A code emailed to an inbox is only as
+ *       strong as that inbox - if the mailbox is compromised, so is this.
+ *     * A verified `email_verified` claim from a party that actually checked.
  *
- *   PKCE   - we send a hash of a secret, then prove we know the secret when
- *            exchanging the code. Stops **authorization code interception**: an
- *            attacker who steals the code from a URL, a log or browser history
- *            still cannot exchange it.
+ *   GAINED:
+ *     * No dependency on an external identity provider, no OAuth client to
+ *       register, no consent screen, no client secret to rotate.
+ *     * It works for any address, not only Google accounts.
+ *     * No third-party script and no redirect to another origin.
  *
- * All three are cheap. Omitting them is how OAuth implementations get broken.
+ * Both designs share the part that does the actual work here: the hashed
+ * allowlist. Neither Google nor an email code decides *who may enter* - the
+ * allowlist does, and it is re-checked on every request.
+ *
+ * ===========================================================================
+ *  WHAT PROTECTS A SIX-DIGIT CODE
+ * ===========================================================================
+ * Not its secrecy - a million possibilities is nothing. Three limits do the work,
+ * and the arithmetic is in src/otp.js: five attempts per code, a ten-minute
+ * lifetime, and a rate limit on requesting codes. Together they turn a
+ * one-second brute force into roughly a year of continuous, fully logged attack.
  */
 
 'use strict';
@@ -54,37 +48,18 @@
 const crypto = require('node:crypto');
 const config = require('./config');
 const cryptoModule = require('./crypto');
+const otp = require('./otp');
+const mailer = require('./mailer');
+const { validateEmail } = require('./validators');
 
 const keys = config.encryption.keys;
-
-/* ===========================================================================
- * GOOGLE ENDPOINTS
- *
- * Hard-coded rather than fetched from the OpenID discovery document
- * (https://accounts.google.com/.well-known/openid-configuration).
- *
- * The discovery document is the more "correct" approach, but it makes startup
- * depend on a network call to Google, and these three URLs have been stable for
- * over a decade. The JWKS, by contrast, we DO fetch, because Google genuinely
- * rotates its signing keys every few weeks - hard-coding those would break the
- * login without warning.
- * ======================================================================== */
-const GOOGLE = Object.freeze({
-  authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
-  tokenUrl: 'https://oauth2.googleapis.com/token',
-  jwksUrl: 'https://www.googleapis.com/oauth2/v3/certs',
-  // The `iss` claim Google puts in its ID tokens. It uses both forms
-  // historically, so both are accepted - checking for only one is a real cause
-  // of intermittent login failures.
-  issuers: ['https://accounts.google.com', 'accounts.google.com'],
-});
 
 /* ===========================================================================
  * COOKIES
  * ======================================================================== */
 
 const SESSION_COOKIE = 'cvc_session';
-const OAUTH_COOKIE = 'cvc_oauth';
+const CHALLENGE_COOKIE = 'cvc_challenge';
 
 /**
  * Parse the Cookie header by hand.
@@ -120,17 +95,12 @@ function parseCookies(req) {
  *               stealing the session outright. Without it, one injected script
  *               ends the game.
  *
- *   SameSite=Lax - the browser will not attach this cookie to cross-site fetch,
- *               XHR, POST or DELETE requests. That gives us CSRF protection for
- *               free on every state-changing admin action.
- *
- *               Why Lax and not Strict? Because the OAuth callback is a
- *               cross-site top-level navigation - Google redirects the browser
- *               to us. Strict would refuse to send the cookie on that
- *               navigation and the login would fail with no useful error. Lax
- *               permits top-level GET navigations while still blocking the
- *               request types CSRF actually uses. It also keeps CV download
- *               links working, since those are ordinary <a href> navigations.
+ *   SameSite  - Strict now, not Lax. The OAuth version needed Lax because Google
+ *               redirected the browser back to us, and Strict would have withheld
+ *               the cookie on that cross-site navigation. There is no external
+ *               redirect any more, so we can take the stronger setting: the
+ *               browser will not attach these cookies to ANY cross-site request,
+ *               including a top-level navigation from another domain.
  *
  *   Secure    - HTTPS only. Deliberately OFF in development, because a Secure
  *               cookie is silently DROPPED over http://localhost and you would
@@ -141,7 +111,7 @@ function setCookie(res, name, value, maxAgeSeconds) {
     `${name}=${encodeURIComponent(value)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=Strict',
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (config.isProduction) parts.push('Secure');
@@ -156,7 +126,7 @@ function setCookie(res, name, value, maxAgeSeconds) {
 function clearCookie(res, name) {
   // Max-Age=0 plus an empty value is the reliable way to delete a cookie. The
   // Path must match the one it was set with, or the browser keeps the original.
-  const parts = [`${name}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  const parts = [`${name}=`, 'Path=/', 'HttpOnly', 'SameSite=Strict', 'Max-Age=0'];
   if (config.isProduction) parts.push('Secure');
   const existing = res.getHeader('Set-Cookie');
   const cookie = parts.join('; ');
@@ -164,352 +134,234 @@ function clearCookie(res, name) {
 }
 
 /* ===========================================================================
- * JWKS - Google's public signing keys
+ * STEP 1 - REQUEST A CODE
  * ======================================================================== */
 
-let jwksCache = { keys: [], fetchedAt: 0, maxAgeMs: 0 };
-
 /**
- * Fetch and cache Google's JSON Web Key Set.
+ * Issue a login code for an email address.
  *
- * Cached because Google rate-limits it and it is requested on every login. The
- * cache duration comes from the response's own Cache-Control header rather than
- * a number we invent, so we automatically respect whatever Google considers
- * current.
+ * ===========================================================================
+ *  THE RESPONSE IS THE SAME WHETHER THE ADDRESS IS AUTHORISED OR NOT
+ * ===========================================================================
+ * This function always resolves. It never tells the caller whether the address
+ * was on the allowlist.
  *
- * `forceRefresh` exists for one specific case: an ID token arrives whose `kid`
- * is not in our cache. That means Google rotated its keys since we last looked,
- * and the correct response is to refetch once rather than reject a perfectly
- * valid login.
+ * If it did, the login page would become an oracle for the allowlist: type
+ * addresses until one comes back "code sent" and you have found the authorised
+ * account. That would undo the entire point of storing only an HMAC of the
+ * address - the config would be unreadable while the login form handed the answer
+ * to anyone who asked.
+ *
+ * So an unauthorised address gets the identical message, and no email.
+ *
+ * TIMING MATTERS TOO. Sending an email takes hundreds of milliseconds; not
+ * sending one takes none. That difference alone would leak membership. Two things
+ * prevent it:
+ *
+ *   1. The caller does NOT await the send - see `deliver` below. The function
+ *      returns as soon as the code is stored.
+ *   2. The work done before returning is identical in both branches: validate,
+ *      compute the blind index, check the allowlist.
+ *
+ * @returns {{accepted: boolean, cooldownSeconds: number, challengeToken: string|null}}
+ *          `accepted` is about the FORM (was the address well-formed and are we
+ *          not in a cooldown) - never about whether the address is authorised.
  */
-async function getGoogleKeys(forceRefresh = false) {
-  const age = Date.now() - jwksCache.fetchedAt;
-  if (!forceRefresh && jwksCache.keys.length > 0 && age < jwksCache.maxAgeMs) {
-    return jwksCache.keys;
+async function requestLoginCode(email) {
+  const validated = validateEmail(email);
+  if (!validated.ok) {
+    return { accepted: false, reason: validated.message, cooldownSeconds: 0, challengeToken: null };
   }
+  const address = validated.value;
 
-  const response = await fetch(config.google.jwksUrlOverride || GOOGLE.jwksUrl, {
-    // Without a timeout a hung request would hang the login indefinitely.
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) {
-    throw new Error(`Could not fetch Google signing keys (HTTP ${response.status}).`);
-  }
-  const body = await response.json();
-  if (!Array.isArray(body.keys) || body.keys.length === 0) {
-    throw new Error('Google returned an empty key set.');
-  }
-
-  // Honour Google's own cache directive; fall back to an hour.
-  const cacheControl = response.headers.get('cache-control') || '';
-  const maxAgeMatch = /max-age=(\d+)/.exec(cacheControl);
-  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3_600_000;
-
-  jwksCache = { keys: body.keys, fetchedAt: Date.now(), maxAgeMs };
-  return jwksCache.keys;
-}
-
-/**
- * Verify a Google ID token and return its claims.
- *
- * This is the security-critical function in the file. Every check below closes a
- * specific, documented attack. Removing any one of them is how real
- * authentication bypasses happen.
- */
-async function verifyGoogleIdToken(idToken, expectedNonce) {
-  if (typeof idToken !== 'string') throw new Error('No ID token received.');
-
-  const segments = idToken.split('.');
-  if (segments.length !== 3) throw new Error('ID token is malformed.');
-
-  const [headerB64, payloadB64, signatureB64] = segments;
-
-  let header;
-  try {
-    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('ID token header is not valid JSON.');
-  }
-
-  /* CHECK 1: the algorithm must be RS256, and we decide that - not the token.
+  /* A per-address cooldown, separate from the IP rate limit. It stops someone
+   * hammering "resend" and flooding a real person's inbox - the IP limit would
+   * not help an attacker who rotates addresses or sits behind a large NAT.
    *
-   * This is the single most important line here. A long list of real CVEs came
-   * from libraries that trusted the token's own `alg` field:
-   *   * `alg: none`  -> signature skipped entirely, forge anything
-   *   * RS256 -> HS256 confusion -> sign with the PUBLIC key, which is public
-   * We pin the algorithm and refuse anything else. */
-  if (header.alg !== 'RS256') {
-    throw new Error(`ID token algorithm is "${header.alg}"; only RS256 is accepted.`);
-  }
-  if (!header.kid) throw new Error('ID token has no key id (kid).');
-
-  /* CHECK 2: signature, against Google's published key for this kid. */
-  let googleKeys = await getGoogleKeys();
-  let jwk = googleKeys.find((k) => k.kid === header.kid);
-  if (!jwk) {
-    // Unknown kid - Google probably rotated. Refetch once before giving up.
-    googleKeys = await getGoogleKeys(true);
-    jwk = googleKeys.find((k) => k.kid === header.kid);
-  }
-  if (!jwk) throw new Error(`No Google signing key matches kid "${header.kid}".`);
-
-  const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
-  const signedData = Buffer.from(`${headerB64}.${payloadB64}`, 'ascii');
-  const signature = Buffer.from(signatureB64, 'base64url');
-
-  if (!crypto.verify('RSA-SHA256', signedData, publicKey, signature)) {
-    throw new Error('ID token signature is invalid.');
+   * Reported for BOTH authorised and unauthorised addresses, because a cooldown
+   * that only applied to real accounts would itself leak membership. */
+  const cooling = otp.cooldownRemaining(address);
+  if (cooling > 0) {
+    return {
+      accepted: false,
+      reason: 'cooldown',
+      cooldownSeconds: cooling,
+      challengeToken: null,
+    };
   }
 
-  // Only NOW is it safe to look at the contents.
-  let claims;
-  try {
-    claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-  } catch {
-    throw new Error('ID token payload is not valid JSON.');
-  }
+  const allowed = cryptoModule.isAllowlisted(keys, address, config.auth.allowedHashes);
 
-  /* CHECK 3: issuer. Confirms Google minted this, not some other identity
-   * provider whose token happens to be well-formed. */
-  if (!GOOGLE.issuers.includes(claims.iss)) {
-    throw new Error(`ID token issuer "${claims.iss}" is not Google.`);
-  }
-
-  /* CHECK 4: audience must be OUR client id.
+  /* Issue a challenge either way.
    *
-   * Without this, a token issued for a completely different Google app would be
-   * accepted here. Anyone could point their own app's login at our callback and
-   * walk in. This check is what makes the token specific to us. */
-  if (claims.aud !== config.google.clientId) {
-    throw new Error('ID token was issued for a different application.');
-  }
-
-  /* CHECK 5: expiry, with a small allowance for clock skew between machines. */
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const SKEW = 60;
-  if (typeof claims.exp !== 'number' || claims.exp + SKEW < nowSeconds) {
-    throw new Error('ID token has expired.');
-  }
-  if (typeof claims.iat === 'number' && claims.iat - SKEW > nowSeconds) {
-    throw new Error('ID token was issued in the future - check the system clock.');
-  }
-
-  /* CHECK 6: nonce. Ties this token to the login attempt we started, so an old
-   * token cannot be replayed. */
-  if (expectedNonce) {
-    if (!claims.nonce) throw new Error('ID token is missing the nonce.');
-    if (
-      claims.nonce.length !== expectedNonce.length ||
-      !crypto.timingSafeEqual(Buffer.from(claims.nonce), Buffer.from(expectedNonce))
-    ) {
-      throw new Error('ID token nonce does not match this login attempt.');
-    }
-  }
-
-  /* CHECK 7: the email must be present AND verified by Google.
+   * Why bother for an address that can never succeed? Because the browser gets a
+   * challenge cookie and lands on the "enter your code" screen in both cases. If
+   * only authorised addresses received one, the presence of the cookie - or being
+   * sent back to step one - would give the game away. The code for an
+   * unauthorised address simply never gets emailed, so nobody can ever supply it.
    *
-   * `email_verified: false` means Google has not confirmed the person controls
-   * that address. Accepting it would let someone create an account claiming any
-   * email they liked - including the one on our allowlist. This check is what
-   * makes the allowlist meaningful. */
-  if (!claims.email) throw new Error('ID token contains no email address.');
-  if (claims.email_verified !== true) {
-    throw new Error('Google has not verified this email address.');
+   * A wasted Map entry that expires in ten minutes is a cheap price for not
+   * leaking the allowlist. */
+  const challenge = otp.issue(address);
+
+  const stamp = new Date().toISOString();
+  if (allowed) {
+    console.log(`[auth] ${stamp}  CODE REQUESTED  ${address}`);
+    /* Fire and forget - deliberately NOT awaited.
+     *
+     * Two reasons. Timing: awaiting would make an authorised address measurably
+     * slower to respond than an unauthorised one, which is the leak this whole
+     * function is built to avoid. Robustness: an SMTP server that is slow or down
+     * must not hang the HTTP response. */
+    mailer
+      .sendLoginCode(address, challenge.code)
+      .then((info) => {
+        console.log(`[auth] ${stamp}  CODE SENT       ${address}  via ${info.via}`);
+      })
+      .catch((err) => {
+        /* The user has already been told "a code has been sent". They will simply
+         * never receive it, so this log line is the only evidence - make it loud. */
+        console.error(
+          `[auth] ${stamp}  CODE SEND FAILED  ${address}  - ${err.message}\n` +
+            `        The user is waiting for a code that will never arrive. ` +
+            `Check the SMTP_* settings in .env.`
+        );
+      });
+  } else {
+    /* Logged as a warning, not silently dropped. An unauthorised address turning
+     * up here is the one signal that somebody is probing the login. */
+    console.warn(`[auth] ${stamp}  CODE DENIED     ${address}  - not on the allowlist`);
   }
 
-  return claims;
+  /* The challenge cookie. Signed, so the browser cannot alter which challenge it
+   * is answering, and short-lived to match the code itself. */
+  const challengeToken = cryptoModule.signSession(
+    keys,
+    {
+      email: address,
+      challengeId: challenge.challengeId,
+      purpose: 'login-challenge',
+    },
+    config.otp.ttlSeconds,
+    config.session.epoch
+  );
+
+  return { accepted: true, cooldownSeconds: 0, challengeToken };
 }
 
 /* ===========================================================================
- * THE OAUTH REQUEST
+ * STEP 2 - VERIFY THE CODE
  * ======================================================================== */
 
-/**
- * Build the Google consent URL and the short-lived cookie that remembers what we
- * sent, so the callback can verify it.
- */
-function beginGoogleLogin(res) {
-  const state = cryptoModule.randomToken(32);
-  const nonce = cryptoModule.randomToken(32);
-
-  /* PKCE: send SHA-256(verifier) now, prove we know `verifier` at exchange time.
-   * S256, never `plain` - `plain` sends the secret itself and protects nothing. */
-  const codeVerifier = cryptoModule.randomToken(48);
-  const codeChallenge = crypto
-    .createHash('sha256')
-    .update(codeVerifier)
-    .digest('base64url');
-
-  /* The three secrets ride in a SIGNED cookie rather than server memory, so the
-   * flow survives a restart and would work across multiple processes. Signed, so
-   * the browser cannot alter them - an attacker who could rewrite `state` here
-   * would defeat the whole point of having it. Two minutes is plenty for a human
-   * to pick an account, and keeps the window for any mischief small. */
-  const pending = cryptoModule.signSession(
-    keys,
-    { state, nonce, codeVerifier, purpose: 'oauth-pending' },
-    120,
-    config.session.epoch
-  );
-  setCookie(res, OAUTH_COOKIE, pending, 120);
-
-  const params = new URLSearchParams({
-    client_id: config.google.clientId,
-    redirect_uri: config.google.redirectUri,
-    response_type: 'code',
-    // Only what we actually need. Asking for more than that is both a privacy
-    // problem and something users notice and refuse on the consent screen.
-    scope: 'openid email profile',
-    state,
-    nonce,
-    code_challenge: codeChallenge,
-    code_challenge_method: 'S256',
-    // Always show the account chooser. Without this, Google silently reuses
-    // whichever account the browser last used, which is confusing when the
-    // whole point is that only one specific account works.
-    prompt: 'select_account',
-  });
-
-  return `${GOOGLE.authorizeUrl}?${params.toString()}`;
-}
+/** Verification outcomes the route layer maps to HTTP responses and messages. */
+const VERIFY = Object.freeze({
+  OK: 'ok',
+  NO_CHALLENGE: 'no-challenge',
+  EXPIRED: 'expired',
+  WRONG_CODE: 'wrong-code',
+  LOCKED: 'locked',
+  NOT_ALLOWED: 'not-allowed',
+});
 
 /**
- * Exchange the authorization code for tokens.
+ * Verify a submitted code and, on success, issue a session.
  *
- * Server-to-server, over TLS, carrying the client secret. This is why the code
- * flow keeps the secret out of the browser entirely.
+ * @returns {{result: string, attemptsLeft?: number, email?: string,
+ *            sessionToken?: string}}
  */
-async function exchangeCodeForTokens(code, codeVerifier) {
-  const body = new URLSearchParams({
-    code,
-    client_id: config.google.clientId,
-    client_secret: config.google.clientSecret,
-    redirect_uri: config.google.redirectUri,
-    grant_type: 'authorization_code',
-    code_verifier: codeVerifier,
-  });
+function verifyLoginCode(req, submittedCode) {
+  const challengeToken = parseCookies(req)[CHALLENGE_COOKIE];
+  if (!challengeToken) return { result: VERIFY.NO_CHALLENGE };
 
-  const response = await fetch(config.google.tokenUrlOverride || GOOGLE.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-    signal: AbortSignal.timeout(10_000),
-  });
-
-  const text = await response.text();
-  let payload;
-  try {
-    payload = JSON.parse(text);
-  } catch {
-    throw new Error(`Google's token endpoint returned a non-JSON response (HTTP ${response.status}).`);
+  const challenge = cryptoModule.verifySession(keys, challengeToken, config.session.epoch);
+  if (!challenge || challenge.purpose !== 'login-challenge') {
+    /* Either forged, or the ten minutes elapsed. The purpose check matters: the
+     * session cookie is signed with the same key, so without it a valid session
+     * token could be presented here as a challenge. */
+    return { result: VERIFY.NO_CHALLENGE };
   }
 
-  if (!response.ok) {
-    /* Google's error descriptions are genuinely useful for diagnosis
-     * (redirect_uri_mismatch, invalid_client) so we surface them in the SERVER
-     * log. They must not reach the browser - see the route handler. */
-    throw new Error(
-      `Token exchange failed: ${payload.error || response.status}` +
-        (payload.error_description ? ` - ${payload.error_description}` : '')
-    );
+  const outcome = otp.verify(challenge.email, submittedCode, challenge.challengeId);
+
+  switch (outcome.result) {
+    case otp.RESULT.NO_CHALLENGE:
+    case otp.RESULT.WRONG_CHALLENGE:
+      return { result: VERIFY.NO_CHALLENGE };
+    case otp.RESULT.EXPIRED:
+      return { result: VERIFY.EXPIRED };
+    case otp.RESULT.TOO_MANY_ATTEMPTS:
+      console.warn(
+        `[auth] ${new Date().toISOString()}  CODE LOCKED     ${challenge.email}  ` +
+          `- ${config.otp.maxAttempts} wrong attempts, challenge destroyed`
+      );
+      return { result: VERIFY.LOCKED };
+    case otp.RESULT.WRONG_CODE:
+      return { result: VERIFY.WRONG_CODE, attemptsLeft: outcome.attemptsLeft };
+    case otp.RESULT.OK:
+      break;
+    default:
+      return { result: VERIFY.NO_CHALLENGE };
   }
 
-  return payload;
-}
-
-/**
- * Complete the login. Returns the claims of the authorised user, or throws.
- */
-async function completeGoogleLogin(req, res, { code, state }) {
-  const cookies = parseCookies(req);
-  const pendingToken = cookies[OAUTH_COOKIE];
-
-  // Whatever happens next, this one-shot cookie is finished with. Clearing it
-  // immediately means a code cannot be replayed against the same pending state.
-  clearCookie(res, OAUTH_COOKIE);
-
-  if (!pendingToken) {
-    throw new Error(
-      'No pending login found. The attempt may have expired (2 minutes) or ' +
-        'cookies may be blocked. Start again from the login page.'
-    );
-  }
-
-  const pending = cryptoModule.verifySession(keys, pendingToken, config.session.epoch);
-  if (!pending || pending.purpose !== 'oauth-pending') {
-    throw new Error('The pending login cookie is invalid or has expired.');
-  }
-
-  if (typeof state !== 'string' || state.length === 0) {
-    throw new Error('Google did not return a state parameter.');
-  }
-  // Constant-time, for the same reason as everywhere else.
-  if (
-    state.length !== pending.state.length ||
-    !crypto.timingSafeEqual(Buffer.from(state), Buffer.from(pending.state))
-  ) {
-    throw new Error('State mismatch - possible CSRF attempt on the login flow.');
-  }
-
-  if (typeof code !== 'string' || code.length === 0) {
-    throw new Error('Google did not return an authorization code.');
-  }
-
-  const tokens = await exchangeCodeForTokens(code, pending.codeVerifier);
-  const claims = await verifyGoogleIdToken(tokens.id_token, pending.nonce);
-
-  /* THE ALLOWLIST CHECK.
+  /* THE CODE WAS CORRECT. Check the allowlist again anyway.
    *
-   * Everything above proves WHO this is. This decides whether they may come in.
-   * The comparison is against hashes - see crypto.js allowlistHash for why the
-   * email itself is nowhere in the code or config. */
-  const allowed = cryptoModule.isAllowlisted(keys, claims.email, config.auth.allowedHashes);
-
-  /* Log every attempt, allowed or denied.
+   * Not paranoia - necessary. A challenge is issued for unauthorised addresses
+   * too (see requestLoginCode for why), so a correct code is not on its own
+   * permission to enter. And the allowlist may have changed during the ten
+   * minutes the code was alive.
    *
-   * The requirement was that nobody should be able to quietly add themselves.
-   * Preventing that is impossible - whoever controls .env controls the app. But
-   * making it VISIBLE is possible, and this is how: a new address appearing here
-   * is a record that someone was let in who was not before. */
-  const stamp = new Date().toISOString();
-  if (allowed) {
-    console.log(`[auth] ${stamp}  LOGIN OK       ${claims.email}  (sub ${claims.sub})`);
-  } else {
+   * Without this line, the anti-enumeration measure would have opened a hole:
+   * anyone who somehow obtained the code for an unauthorised address would be let
+   * in. Belt and braces where the two features meet. */
+  if (!cryptoModule.isAllowlisted(keys, challenge.email, config.auth.allowedHashes)) {
     console.warn(
-      `[auth] ${stamp}  LOGIN DENIED   ${claims.email}  (sub ${claims.sub})  ` +
-        `- not on the allowlist`
+      `[auth] ${new Date().toISOString()}  LOGIN DENIED    ${challenge.email}  ` +
+        `- correct code but not on the allowlist`
     );
+    return { result: VERIFY.NOT_ALLOWED };
   }
 
-  if (!allowed) {
-    const err = new Error('This Google account is not authorised to use this application.');
-    err.code = 'NOT_ALLOWLISTED';
-    err.email = claims.email;
-    throw err;
-  }
+  console.log(`[auth] ${new Date().toISOString()}  LOGIN OK        ${challenge.email}`);
 
-  /* Issue the session. Note what is NOT stored in it: no tokens from Google, no
-   * refresh token, no profile beyond what the page displays. We needed Google
-   * only to establish identity once; keeping its credentials afterwards would be
-   * extra secret material with no purpose. */
   const sessionToken = cryptoModule.signSession(
     keys,
     {
-      email: claims.email,
-      name: claims.name || claims.email,
-      sub: claims.sub,
+      email: challenge.email,
       purpose: 'admin-session',
     },
     config.session.ttlSeconds,
     config.session.epoch
   );
-  setCookie(res, SESSION_COOKIE, sessionToken, config.session.ttlSeconds);
 
-  return claims;
+  return { result: VERIFY.OK, email: challenge.email, sessionToken };
+}
+
+/** Abandon a pending challenge - "use a different address". */
+function cancelChallenge(req, res) {
+  const challengeToken = parseCookies(req)[CHALLENGE_COOKIE];
+  if (challengeToken) {
+    const challenge = cryptoModule.verifySession(keys, challengeToken, config.session.epoch);
+    if (challenge && challenge.purpose === 'login-challenge') {
+      otp.cancel(challenge.email);
+    }
+  }
+  clearCookie(res, CHALLENGE_COOKIE);
+}
+
+/**
+ * The email a pending challenge is for, so the code screen can display it.
+ * Returns null when there is no valid challenge.
+ */
+function pendingEmail(req) {
+  const token = parseCookies(req)[CHALLENGE_COOKIE];
+  if (!token) return null;
+  const challenge = cryptoModule.verifySession(keys, token, config.session.epoch);
+  if (!challenge || challenge.purpose !== 'login-challenge') return null;
+  return challenge.email;
 }
 
 /* ===========================================================================
- * MIDDLEWARE
+ * SESSIONS AND MIDDLEWARE
  * ======================================================================== */
 
 /** Read the session from the request, or null. */
@@ -521,9 +373,9 @@ function getSession(req) {
 
   /* Re-check the allowlist on EVERY request, not just at login.
    *
-   * This matters: it means removing someone from AUTHORIZED_USERS locks them out
-   * within one request, instead of leaving their existing session valid until it
-   * expires hours later. Revocation you cannot rely on is not revocation. */
+   * This is what makes removing someone from AUTHORIZED_USERS take effect within
+   * one request, instead of leaving their existing session valid until it expires
+   * hours later. Revocation you cannot rely on is not revocation. */
   if (!cryptoModule.isAllowlisted(keys, claims.email, config.auth.allowedHashes)) {
     console.warn(
       `[auth] Session rejected for ${claims.email} - no longer on the allowlist.`
@@ -551,15 +403,14 @@ function requireLogin(req, res, next) {
   /* Decide whether the caller wants JSON or a page.
    *
    * NOTE `req.originalUrl`, NOT `req.path`. Inside a router mounted at a prefix,
-   * `req.path` is only the part AFTER the mount point - so for
-   * /api/submissions it is just "/". Checking req.path for an "/api/" prefix
-   * therefore never matches, and every API call gets a redirect to the login page
-   * instead of a 401. A fetch() then receives HTML where it expected JSON, and
-   * the error surfaces somewhere completely unrelated. This was a real bug here.
+   * `req.path` is only the part AFTER the mount point - so for /api/submissions it
+   * is just "/". Checking req.path for an "/api/" prefix therefore never matches,
+   * and every API call gets a redirect to the login page instead of a 401. A
+   * fetch() then receives HTML where it expected JSON, and the error surfaces
+   * somewhere completely unrelated. This was a real bug here.
    *
    * The Accept header settles the rest: a browser navigating to a page sends
-   * "text/html", while fetch() defaults to "* / *". So a navigation to "/" gets
-   * the redirect, and a POST to /api/submissions gets the 401. */
+   * "text/html", while fetch() defaults to "* / *". */
   const fullPath = req.originalUrl || req.url || '';
   const isApiCall =
     fullPath.startsWith('/api/') && !(req.headers.accept || '').includes('text/html');
@@ -577,14 +428,14 @@ function requireLogin(req, res, next) {
 /**
  * Reject state-changing requests that did not originate from our own pages.
  *
- * SameSite=Lax already blocks cross-site fetch/POST/DELETE from carrying the
- * session cookie, so this is a second, independent layer. It costs nothing and
- * covers the case of a browser that mishandles SameSite, or a future change that
- * loosens the cookie policy without anyone noticing.
+ * `SameSite=Strict` on the session cookie already means the browser will not
+ * attach it to any cross-site request, so this is a second, independent layer. It
+ * costs nothing and covers a browser that mishandles SameSite, or a future change
+ * that loosens the cookie policy without anyone noticing.
  *
- * `Sec-Fetch-Site` is set by the browser and cannot be forged by page
- * JavaScript. When it is absent (an older browser, or a deliberate API client
- * like our test suite) we fall back to checking Origin.
+ * `Sec-Fetch-Site` is set by the browser and cannot be forged by page JavaScript.
+ * When it is absent (an older browser, or a deliberate API client such as the
+ * test suite) we fall back to checking Origin.
  */
 function requireSameOrigin(req, res, next) {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
@@ -593,10 +444,7 @@ function requireSameOrigin(req, res, next) {
 
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none') {
-    return res.status(403).json({
-      ok: false,
-      error: 'Cross-site request refused.',
-    });
+    return res.status(403).json({ ok: false, error: 'Cross-site request refused.' });
   }
 
   const origin = req.headers.origin;
@@ -612,14 +460,18 @@ function requireSameOrigin(req, res, next) {
 
 module.exports = {
   SESSION_COOKIE,
-  OAUTH_COOKIE,
+  CHALLENGE_COOKIE,
+  VERIFY,
+
   parseCookies,
   setCookie,
   clearCookie,
-  beginGoogleLogin,
-  completeGoogleLogin,
-  verifyGoogleIdToken,
-  getGoogleKeys,
+
+  requestLoginCode,
+  verifyLoginCode,
+  cancelChallenge,
+  pendingEmail,
+
   getSession,
   requireLogin,
   requireSameOrigin,

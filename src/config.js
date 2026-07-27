@@ -87,42 +87,57 @@ const config = Object.freeze({
     maxMb: positiveInt('MAX_UPLOAD_MB', 5),
   }),
 
-  /* NOTE: ADMIN_USER / ADMIN_PASSWORD are gone.
+  /* NOTE: ADMIN_USER / ADMIN_PASSWORD and all GOOGLE_* settings are gone.
    *
-   * The admin area used HTTP Basic auth with a shared password. That is now
-   * replaced by Google Sign-In with a per-person allowlist, so there is no
-   * application password left to configure - or to leak, or to forget to change
-   * from the default. Any ADMIN_PASSWORD still sitting in your .env is dead
-   * config and can be deleted. */
+   * The admin area first used HTTP Basic auth with a shared password, then Google
+   * Sign-In. Both are replaced by an emailed six-digit code plus a per-person
+   * allowlist. There is no application password left to configure, and no external
+   * identity provider to register with. Any ADMIN_PASSWORD or GOOGLE_* line still
+   * sitting in your .env is dead config and can be deleted. */
 
-  /* Google Sign-In.
+  /** Shown in the login email's subject and body. */
+  appName: optional('APP_NAME', 'CV Collector'),
+
+  /* SMTP, for delivering login codes.
    *
-   * NOT `required()`, deliberately. Without these the app still starts and still
-   * serves the public CV form - only the admin login is unavailable, and /login
-   * explains exactly what is missing. Refusing to boot at all would mean nobody
-   * could see the form either, which is a worse outcome for one absent setting.
+   * NOT `required()`, deliberately. With no SMTP the app still starts and login
+   * still WORKS - the code is written to the server console and to
+   * logs/login-codes.log instead. So the whole flow is usable before you have
+   * arranged an email provider.
    *
-   * `configured` is what the routes branch on. */
-  google: Object.freeze({
-    clientId: optional('GOOGLE_CLIENT_ID', ''),
-    clientSecret: optional('GOOGLE_CLIENT_SECRET', ''),
-    redirectUri: optional(
-      'GOOGLE_REDIRECT_URI',
-      `http://localhost:${positiveInt('PORT', 3000)}/auth/google/callback`
-    ),
-    configured:
-      optional('GOOGLE_CLIENT_ID', '') !== '' &&
-      optional('GOOGLE_CLIENT_SECRET', '') !== '',
-    /* Let the test suite point the token exchange and the key set at local stubs
-     * instead of Google.
-     *
-     * Read from the environment rather than exposing a `_setKeysForTesting()`
-     * hook, deliberately: there is then NO test-only branch inside the
-     * production code path. The verification logic that runs in the tests is
-     * byte-for-byte the logic that runs in production - only the URL differs.
-     * A test that exercises a special code path proves less than it appears to. */
-    tokenUrlOverride: optional('GOOGLE_TOKEN_URL_OVERRIDE', ''),
-    jwksUrlOverride: optional('GOOGLE_JWKS_URL_OVERRIDE', ''),
+   * The previous Google Sign-In version could not be used at all until an OAuth
+   * client existed. A login that is unusable until an external service is set up
+   * is a dead end; one that degrades to "the code is in your terminal" is not.
+   *
+   * The fallback REFUSES to run when NODE_ENV=production - see src/mailer.js. */
+  smtp: Object.freeze({
+    host: optional('SMTP_HOST', ''),
+    port: positiveInt('SMTP_PORT', 587),
+    user: optional('SMTP_USER', ''),
+    password: optional('SMTP_PASSWORD', ''),
+    /* Many providers reject a From that is not the authenticated mailbox, so
+     * default to the SMTP user rather than inventing an address. */
+    from: optional('SMTP_FROM', optional('SMTP_USER', 'no-reply@localhost')),
+    // Host alone decides. A local relay may legitimately need no credentials.
+    configured: optional('SMTP_HOST', '') !== '',
+  }),
+
+  /* The login codes.
+   *
+   * These three numbers ARE the security of a six-digit code - its secrecy is
+   * worth almost nothing on its own, since a million possibilities can be
+   * exhausted in under a second. The arithmetic is worked through in src/otp.js.
+   * Loosen any of them and think about what it does to that calculation. */
+  otp: Object.freeze({
+    ttlSeconds: positiveInt('OTP_TTL_MINUTES', 10) * 60,
+    // Attempts per code. On the last failure the code is destroyed, not just
+    // rejected - otherwise guessing is unlimited.
+    maxAttempts: positiveInt('OTP_MAX_ATTEMPTS', 5),
+    // Per-address cooldown, so nobody can flood a real inbox with "resend".
+    resendCooldownSeconds: positiveInt('OTP_RESEND_COOLDOWN_SECONDS', 60),
+    // Per-IP limit on requesting codes. The number the brute-force maths rests on.
+    maxRequestsPerWindow: positiveInt('OTP_MAX_REQUESTS_PER_WINDOW', 5),
+    requestWindowMinutes: positiveInt('OTP_REQUEST_WINDOW_MINUTES', 15),
   }),
 
   /* Who may sign in.

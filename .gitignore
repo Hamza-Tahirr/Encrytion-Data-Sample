@@ -26,6 +26,13 @@ uploads/
 # directory the project can produce.
 decrypted/
 
+# --- Login codes ---
+# When no SMTP is configured, six-digit login codes are written here so you can
+# use the app without an email provider. Anyone who can read this file can sign
+# in, so it must never be committed. (The fallback also refuses to run when
+# NODE_ENV=production - see src/mailer.js.)
+logs/
+
 # --- Backups ---
 # mysqldump output and uploads archives. Note that a backup taken BEFORE the
 # encryption migration contains the data in PLAINTEXT.

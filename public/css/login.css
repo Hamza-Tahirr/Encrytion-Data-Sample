@@ -110,51 +110,150 @@ h1 {
   border: 1px solid var(--warn);
 }
 
-/* --- Google button ------------------------------------------------------- */
-.google-btn {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: .65rem;
+.alert.is-ok {
+  padding: .75rem .85rem;
+  margin-bottom: 1.1rem;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* --- fields -------------------------------------------------------------- */
+label {
+  display: block;
+  text-align: left;
+  margin-bottom: .35rem;
+  font-size: .8rem;
+  font-weight: 600;
+}
+
+input[type="email"],
+input[type="text"] {
   width: 100%;
-  padding: .7rem 1rem;
-  font-size: .93rem;
-  font-weight: 550;
+  padding: .65rem .7rem;
+  font: inherit;
+  font-size: .95rem;
   color: var(--text);
   background: var(--card-bg);
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  text-decoration: none;
-  cursor: pointer;
-  transition: border-color .15s, box-shadow .15s, background .15s;
+  transition: border-color .15s, box-shadow .15s;
 }
 
-.google-btn:hover {
+input:hover { border-color: var(--accent); }
+
+/* :focus-visible, not :focus - shows the ring for keyboard users without a halo
+   after every mouse click. Never remove it: on a page with two controls, the
+   focus ring IS the interface for a keyboard user. */
+input:focus-visible {
+  outline: none;
   border-color: var(--accent);
-  box-shadow: 0 1px 6px rgba(47, 111, 237, .18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
-/* Never remove the focus ring - a keyboard user would have no idea where they
-   are, and on a page with one control that is the whole interface. */
-.google-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+input.is-invalid { border-color: var(--error); background: var(--error-soft); }
+
+/* The six-digit field. Wide letter-spacing and a monospace face make the digits
+   easy to read back against the email and easy to spot a mistyped one. */
+.code-input {
+  text-align: center;
+  font-family: Consolas, "SF Mono", Menlo, monospace;
+  font-size: 1.65rem !important;
+  font-weight: 600;
+  letter-spacing: .5em;
+  /* Compensates for letter-spacing being added AFTER the last character, which
+     otherwise makes centred text look shifted to the left. */
+  text-indent: .5em;
+  padding: .6rem .5rem;
 }
 
-.google-btn__icon { width: 18px; height: 18px; flex-shrink: 0; }
-
-/* Applied by JS when the flow is disabled, e.g. Google is not configured. */
-.google-btn.is-disabled {
-  opacity: .5;
-  pointer-events: none;   /* the click does nothing */
-  cursor: not-allowed;
-}
-
-.hint {
-  margin: 1rem 0 0;
+.error {
+  margin: .35rem 0 0;
+  min-height: 1rem;      /* reserve the space so the layout does not jump */
   font-size: .78rem;
-  color: var(--text-muted);
+  color: var(--error);
+  text-align: left;
 }
+
+/* --- primary button ------------------------------------------------------ */
+.primary-btn {
+  position: relative;
+  width: 100%;
+  margin-top: .35rem;
+  padding: .7rem 1rem;
+  font: inherit;
+  font-size: .93rem;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background .15s, opacity .15s;
+}
+
+.primary-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.primary-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.primary-btn:disabled { opacity: .6; cursor: not-allowed; }
+
+.primary-btn__spinner { display: none; }
+
+/* While a request is in flight: hide the label, show a spinner. Prevents an
+   impatient double-click from sending two code requests. */
+.primary-btn.is-loading .primary-btn__label { visibility: hidden; }
+.primary-btn.is-loading .primary-btn__spinner {
+  display: block;
+  position: absolute;
+  top: 50%; left: 50%;
+  width: 16px; height: 16px;
+  margin: -8px 0 0 -8px;
+  border: 2px solid rgba(255, 255, 255, .35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin .65s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* --- secondary actions --------------------------------------------------- */
+.step-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-top: 1rem;
+}
+
+.link-btn {
+  padding: 0;
+  font: inherit;
+  font-size: .78rem;
+  color: var(--accent);
+  background: none;
+  border: none;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.link-btn:hover:not(:disabled) { filter: brightness(1.15); }
+.link-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.link-btn:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
+/* --- the "no SMTP configured" notice ------------------------------------- */
+.dev-notice {
+  margin: 0 0 1.1rem;
+  padding: .7rem .8rem;
+  font-size: .78rem;
+  line-height: 1.45;
+  text-align: left;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px dashed var(--warn);
+  border-radius: 8px;
+}
+.dev-notice strong { display: block; margin-bottom: .2rem; }
 
 /* --- footer -------------------------------------------------------------- */
 .card__footer {

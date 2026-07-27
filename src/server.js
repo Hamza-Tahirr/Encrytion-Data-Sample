@@ -27,6 +27,7 @@ const storage = require('./storage');
 const submissionsRouter = require('./routes/submissions');
 const authRouter = require('./routes/auth');
 const auth = require('./auth');
+const mailer = require('./mailer');
 
 const app = express();
 
@@ -208,12 +209,11 @@ app.get('/api/health', async (_req, res) => {
 });
 
 /**
- * Authentication: the login page and the Google OAuth flow.
+ * Authentication: the login page and the email-code endpoints.
  *
- * Mounted at the ROOT, not under /api, because these are browser navigations
- * (/login, /auth/google/callback) rather than API calls. Google redirects the
- * browser to the callback URL, so it has to be a normal page route - and the URL
- * must match exactly what is registered in the Google Cloud Console.
+ * Mounted at the ROOT rather than under /api because /login is a page a browser
+ * navigates to, not an API call. The /auth/* endpoints sit alongside it so the
+ * whole flow lives under one router.
  *
  * Registered FIRST so /login is reachable without a session. Put the login
  * requirement above it and you get an infinite redirect loop: /login demands a
@@ -368,17 +368,42 @@ async function start() {
      * nobody can log into looks identical to a working one until you try. Better
      * to say so before the first attempt than to let someone debug a login that
      * was never configured. */
-    console.log(`  encryption     : AES-256-CBC, key loaded, 6 sub-keys derived`);
+    /* (c) Refuse to start in production with the console fallback active.
+     *
+     * Deliberately before the port opens. Printing login codes to a log file is a
+     * fine convenience on a laptop and an outright vulnerability on a live host -
+     * anyone who can read that file can sign in. So it fails loudly rather than
+     * degrading quietly. */
+    mailer.assertSafeForEnvironment();
+
+    console.log(`  encryption     : AES-256-CBC, key loaded, 7 sub-keys derived`);
     console.log(`  admin panel    : REMOVED - no web endpoint returns decrypted data`);
-    if (!config.google.configured) {
-      console.log(`  login          : NOT CONFIGURED - Google credentials missing`);
-    } else if (config.auth.allowedHashes.length === 0) {
-      console.log(`  login          : Google OK, but NO authorised accounts`);
+
+    const accounts = config.auth.allowedHashes.length;
+    if (accounts === 0) {
+      console.log(`  login          : email code, but NO authorised accounts`);
     } else {
-      const n = config.auth.allowedHashes.length;
       console.log(
-        `  login          : Google Sign-In, ${n} authorised account${n === 1 ? '' : 's'}`
+        `  login          : 6-digit email code, ${accounts} authorised ` +
+          `address${accounts === 1 ? '' : 'es'}`
       );
+    }
+
+    if (config.smtp.configured) {
+      /* Check SMTP now rather than on the first login. A wrong password or a
+       * blocked port otherwise shows up as a code that silently never arrives,
+       * which is a miserable thing to debug from the browser side. */
+      const smtp = await mailer.verifyConnection();
+      if (smtp.ok) {
+        console.log(`  email          : SMTP ${config.smtp.host}:${config.smtp.port} - connected`);
+      } else {
+        console.log(
+          `  email          : SMTP ${config.smtp.host}:${config.smtp.port} - ` +
+            `FAILED (${smtp.reason})`
+        );
+      }
+    } else {
+      console.log(`  email          : not configured - codes go to THIS CONSOLE`);
     }
 
     // (d) Only now open the port.
@@ -391,27 +416,29 @@ async function start() {
       console.log(`\n  Read the data  : npm run db:show    (decrypted, local only)`);
       console.log(`                   npm run db:raw     (the ciphertext)`);
 
-      if (!config.google.configured) {
+      if (config.auth.allowedHashes.length === 0) {
         console.log(
           `\n  ${'-'.repeat(66)}\n` +
-            `  NOBODY CAN GET IN YET - and that includes you.\n` +
+            `  NO ADDRESSES ARE AUTHORISED, so nobody can sign in - including you.\n` +
+            `  An empty allowlist fails CLOSED. It never means "allow everyone".\n` +
             `\n` +
-            `  The whole application is behind Google Sign-In now, so without\n` +
-            `  Google credentials there is no way past the login page. Even the\n` +
-            `  CV form is gated.\n` +
-            `\n` +
-            `  You need a Google OAuth client id and secret - about 5 minutes in\n` +
-            `  the Google Cloud Console. Step by step, with the exact clicks:\n` +
-            `\n` +
-            `      SETUP-GOOGLE-LOGIN.md\n` +
+            `  Fix:  npm run authorize -- your@email.com\n` +
             `  ${'-'.repeat(66)}`
         );
-      } else if (config.auth.allowedHashes.length === 0) {
+      } else if (!config.smtp.configured) {
         console.log(
           `\n  ${'-'.repeat(66)}\n` +
-            `  NO ACCOUNTS ARE AUTHORISED, so nobody can sign in.\n` +
-            `  An empty allowlist fails CLOSED - it never means "allow everyone".\n` +
-            `  Fix:  npm run authorize -- your@email.com\n` +
+            `  NO EMAIL CONFIGURED - and login still works.\n` +
+            `\n` +
+            `  Enter your address at /login and the six-digit code will be\n` +
+            `  printed HERE, in this terminal, and appended to\n` +
+            `  logs/login-codes.log\n` +
+            `\n` +
+            `  That is the development fallback. It refuses to run when\n` +
+            `  NODE_ENV=production, because a code in a log file means anyone\n` +
+            `  who can read that file can sign in.\n` +
+            `\n` +
+            `  To send real email instead: SETUP-EMAIL-LOGIN.md\n` +
             `  ${'-'.repeat(66)}`
         );
       }

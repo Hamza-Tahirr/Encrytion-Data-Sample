@@ -9,7 +9,7 @@ you can run.
 
 - All encryption lives in one file: [`src/crypto.js`](src/crypto.js)
 - All authentication lives in one file: [`src/auth.js`](src/auth.js)
-- 136 automated tests: `npm run test:e2e` (84) and `npm run test:auth` (52)
+- 152 automated tests: `npm run test:e2e` (92) and `npm run test:auth` (60)
 
 ---
 
@@ -22,7 +22,7 @@ you can run.
 | IV | 16 random bytes, **fresh for every single value** |
 | Integrity | **HMAC-SHA256**, encrypt-then-MAC |
 | Searchable field | HMAC-SHA256 **blind index** |
-| Key derivation | **HKDF-SHA256** (RFC 5869), one master key to six sub-keys |
+| Key derivation | **HKDF-SHA256** (RFC 5869), one master key to seven sub-keys |
 | Library | `node:crypto` — a binding onto **OpenSSL** |
 | Third-party crypto packages | **None** |
 | Key storage | `.env`, git-ignored |
@@ -108,13 +108,13 @@ The alternatives were rejected for specific reasons:
 
 ---
 
-## 4. Key management: one master key, six sub-keys
+## 4. Key management: one master key, seven sub-keys
 
 `.env` holds **one** 256-bit master key, generated with `crypto.randomBytes` (the
 OS entropy pool — never `Math.random`, which is a seeded PRNG whose output can be
 reconstructed from a few samples).
 
-At startup, **HKDF-SHA256** derives six independent sub-keys from it, each
+At startup, **HKDF-SHA256** derives seven independent sub-keys from it, each
 labelled with its purpose:
 
 ```
@@ -122,18 +122,18 @@ ENCRYPTION_KEY  (32 bytes, in .env)
         |
         |  HKDF-SHA256, one label per purpose
         v
- ┌──────┴──────┬─────────────┬──────────┬─────────────┬──────────┐
- v             v             v          v             v          v
-encryption  blindIndex    mac    fingerprint    session    allowlist
-    |            |          |          |            |           |
-AES-256-CBC  keeps email  detects   duplicate    signs      hashes the
-on fields    searchable   tampering  detection   login      authorised
-and files                                       cookies      emails
-    |
+ ┌──────┴──────┬────────────┬────────────┬─────────┬───────────┬──────┐
+ v             v            v            v         v           v      v
+encryption  blindIndex    mac      fingerprint  session   allowlist   otp
+    |            |         |            |          |          |        |
+AES-256-CBC  keeps email  detects   duplicate    signs    hashes the  hashes
+on fields    searchable  tampering  detection   login     authorised  the
+and files                                       cookies    emails    login
+    |                                                               codes
     └──► this is the only sub-key handed out for SQL decryption
 ```
 
-### Why not use the same key for all six?
+### Why not use the same key for all seven?
 
 Because reusing one key across different algorithms is how subtle breaks happen.
 If the same key both encrypts and MACs, certain constructions let an attacker use
@@ -154,8 +154,8 @@ Our master key is already 256 bits of CSPRNG output, so there is no weakness to
 compensate for — and a fixed salt keeps the derivation reproducible, which it must
 be, or yesterday's data could not be decrypted.
 
-**Verified by test:** `npm run test:auth` asserts all six sub-keys are 32 bytes and
-mutually distinct.
+**Verified by test:** `npm run test:auth` asserts all seven sub-keys are 32 bytes
+and mutually distinct.
 
 ---
 
@@ -447,10 +447,40 @@ with the wrong block mode it recovers nothing.
 
 ---
 
-## 11. The login allowlist is also cryptography
+## 11. The login is also cryptography
 
-Access is limited to specific Google accounts, and **the authorised email address
-is not stored anywhere in plaintext**. `.env` holds:
+Login is a six-digit code emailed to an authorised address. Two parts of it are
+cryptographic.
+
+### The codes
+
+The plaintext code is **never stored** - only `HMAC-SHA256(otp_key, blindIndex + ":" + code)`.
+Same reasoning as a password database: a memory dump, a swap file, or a future
+version that persists this to MySQL should not hand over a set of currently-valid
+login codes.
+
+It is an HMAC rather than a plain hash because six digits is far too little entropy
+for a bare hash to protect - all million can be precomputed instantly. The key is
+what makes hashing the code meaningful at all.
+
+The email's blind index is mixed in, which **binds the code to the address it was
+issued for**. Without that, a code emailed to one person could be redeemed as
+somebody else - you would need only the six digits, not the identity.
+
+Codes come from `crypto.randomInt`, which is uniform and cryptographically secure.
+Two wrong ways worth naming: `Math.random()` is a seeded PRNG whose state can be
+recovered from a few outputs, so seeing one code would let you compute the next;
+and `randomBytes(3) % 1000000` has modulo bias, because 2^24 does not divide evenly
+by a million.
+
+What actually protects the code is not its secrecy but three limits - five
+attempts (after which it is *destroyed*), ten minutes, and a rate limit on
+requests. See SETUP-EMAIL-LOGIN.md for the arithmetic: together they turn a
+one-second brute force into roughly a year.
+
+### The allowlist
+
+**The authorised email address is not stored anywhere in plaintext.** `.env` holds:
 
 ```
 AUTHORIZED_USERS=<64 hex characters>
@@ -640,11 +670,12 @@ removal cannot be quietly undone.
 ## 15. Test coverage
 
 ```bash
-npm run test:e2e     # 84 tests, needs the server running
-npm run test:auth    # 52 tests, needs neither server nor Google account
+npm run test:e2e     # 92 tests, needs the server running
+npm run test:auth    # 60 tests, needs neither a server nor an email provider
 ```
 
-**136 tests. Real server, real MySQL, real files — nothing mocked except Google.**
+**152 tests. Real server, real MySQL, real files, real login flow — nothing
+mocked.**
 
 ### The 19 encryption tests prove
 
@@ -664,22 +695,39 @@ npm run test:auth    # 52 tests, needs neither server nor Google account
 - The wrong key recovers nothing, and is rejected outright for files
 - MySQL decrypts what Node encrypted, Unicode included
 - MySQL with the *wrong* block mode recovers nothing
-- All six HKDF sub-keys are distinct
+- All seven HKDF sub-keys are distinct
 - A stored file is recoverable byte-for-byte through the real recovery path
 
-### The 52 auth tests become Google
+### The 60 auth tests
 
-They generate an RSA keypair, serve the public half as a JWKS from a throwaway
-local server, and mint ID tokens with exactly one thing wrong each: `alg:none`,
-RS256→HS256 confusion, unknown signing key, tampered payload, wrong audience,
-wrong issuer, expired, future-dated, unverified email, missing email, empty email,
-nonce mismatch, absent nonce, unknown `kid`, malformed tokens. Every one is
-rejected, and the test asserts it was rejected **for the right reason** — a test
-that only checks "it failed" passes even when it failed for an unrelated reason.
+They cover the parts that carry the security argument, not just the happy path:
 
-The code under test is unchanged; only the JWKS URL differs from production. There
-is no test-only branch inside the verification path, because a test that exercises
-a special code path proves much less than it appears to.
+- codes are uniformly distributed across the full range (a modulo-biased generator
+  fails this) and keep their leading zeros
+- the attempt cap **destroys** the code — afterwards even the correct one fails
+- a code is single-use, and requesting again invalidates the previous one
+- a code is bound to one address *and* one browser
+- a wrong challenge id does **not** burn an attempt, so nobody can lock a real user
+  out without knowing the code
+- an expired code is refused — tested by moving the clock, not by sleeping
+- the plaintext code appears nowhere reachable in the module
+- an unauthorised address receives a byte-identical response
+- a **correct code for an unauthorised address still cannot sign in**
+- the console fallback refuses to run in production, verified by spawning a real
+  process with `NODE_ENV=production`
+
+Each assertion names the outcome it expects rather than merely checking that
+something failed. That is not pedantry: a test asserting only "it failed" passes
+even when it failed for an entirely unrelated reason, which is how a security test
+quietly stops testing anything. Two real bugs were caught here precisely because
+the assertions were specific — a dead `EXPIRED` code path in `otp.js`, and a
+garbage-input test that silently stopped testing after the attempt cap fired.
+
+### The login flow is tested over HTTP too
+
+`e2e-test.js` section 5 walks the real thing: request a code, read it from the dev
+log, submit it, receive a session, then use that session to fetch the form. A gate
+you can only open by forging the key is not a gate anyone has proved works.
 
 ---
 
@@ -688,6 +736,7 @@ a special code path proves much less than it appears to.
 | Change | Why |
 |---|---|
 | **HTTPS**, via nginx/Caddy with a Let's Encrypt certificate | Encryption at rest does nothing in transit. The session cookie needs `Secure` |
+| **Configure SMTP** | Mandatory - the console fallback refuses to start in production, because codes in a log file mean anyone who can read it can sign in |
 | **`NODE_ENV=production`** | Adds the `Secure` cookie flag; stops error responses including internal detail |
 | **Move the key to a managed service** | KMS / Key Vault / Vault. Removes routes 1 and 5 from the threat table entirely, and gives you an audit log and revocation |
 | **Consider envelope encryption** | A key-encryption key that never leaves the KMS, wrapping a data key. Rotating the KEK then requires no re-encryption of data at all |
@@ -707,7 +756,8 @@ two files rather than tracing calls across ten:
 | File | What it holds |
 |---|---|
 | [`src/crypto.js`](src/crypto.js) | Every encryption, HMAC, blind index and key-derivation operation. Nothing else in the codebase calls Node's crypto module for encryption |
-| [`src/auth.js`](src/auth.js) | Every authentication decision: the OAuth flow, ID token verification, the allowlist check, session signing |
+| [`src/auth.js`](src/auth.js) | Every authentication decision: the login flow, the allowlist check, session signing, cookie policy |
+| [`src/otp.js`](src/otp.js) | Login code generation, hashing, expiry and the attempt cap - with the brute-force arithmetic written out |
 
 Supporting:
 

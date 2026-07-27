@@ -1,15 +1,17 @@
 /**
  * routes/auth.js
  * ---------------------------------------------------------------------------
- *   GET  /login                    the sign-in page
- *   GET  /auth/google              start the flow (redirects to Google)
- *   GET  /auth/google/callback     Google sends the user back here
- *   POST /auth/logout              end the session
- *   GET  /auth/me                  who am I (shown on the form's session bar)
+ *   GET  /login                the sign-in page (email, then code)
+ *   POST /auth/request-code    step 1 - email me a code
+ *   POST /auth/verify-code     step 2 - here is the code
+ *   POST /auth/cancel          abandon the pending code, use a different address
+ *   POST /auth/logout          end the session
+ *   GET  /auth/me              who am I
+ *   GET  /auth/status          setup diagnostics, safe to expose
  *
- * The security work lives in src/auth.js. This file is the HTTP plumbing around
- * it, plus one thing that matters a great deal: deciding what to tell the user
- * when a login fails.
+ * The security work lives in src/auth.js and src/otp.js. This file is the HTTP
+ * plumbing, plus one thing that matters a great deal: deciding what to tell the
+ * caller when something fails.
  */
 
 'use strict';
@@ -20,24 +22,46 @@ const rateLimit = require('express-rate-limit');
 
 const config = require('../config');
 const auth = require('../auth');
+const otp = require('../otp');
 
 const router = express.Router();
 
-/**
- * Rate limit the login flow.
+/* ===========================================================================
+ * RATE LIMITS
  *
- * A login endpoint is the most attacked URL on any site. Even though ours accepts
- * no password to guess, an unlimited flow can still be used to hammer Google's
- * token endpoint via us, or to fill the log with noise until the real denied
- * attempt is buried. Twenty attempts per ten minutes is far more than a person
- * needs and far less than a script wants.
- */
-const loginLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 20,
+ * These are not decoration - they are load-bearing. A six-digit code has a
+ * million possibilities and five attempts, so an attacker's whole strategy is to
+ * request many codes. Limiting requests is what turns a one-second brute force
+ * into roughly a year. The arithmetic is in src/otp.js.
+ * ======================================================================== */
+
+/** Requesting codes. Tight, because this is the limit the maths depends on. */
+const requestLimiter = rateLimit({
+  windowMs: config.otp.requestWindowMinutes * 60 * 1000,
+  limit: config.otp.maxRequestsPerWindow,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  message: { ok: false, error: 'Too many sign-in attempts. Please wait and try again.' },
+  message: {
+    ok: false,
+    error: 'Too many code requests from this network. Please wait and try again.',
+  },
+});
+
+/**
+ * Submitting codes. Looser than the request limit, because a real person
+ * mistyping twice must not be locked out - and the five-attempt cap in otp.js is
+ * the real defence here. This limiter only stops someone hammering the endpoint
+ * across many challenges at once.
+ */
+const verifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 40,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    ok: false,
+    error: 'Too many attempts from this network. Please wait and try again.',
+  },
 });
 
 /* ===========================================================================
@@ -45,35 +69,22 @@ const loginLimiter = rateLimit({
  * ======================================================================== */
 router.get('/login', (req, res) => {
   // Already signed in? Do not make them do it again.
-  if (auth.getSession(req)) return res.redirect('/admin');
-
+  if (auth.getSession(req)) return res.redirect('/');
   res.sendFile(path.join(config.projectRoot, 'public', 'login.html'));
 });
 
 /* ===========================================================================
- * GET /auth/google  - begin
+ * POST /auth/request-code
  * ======================================================================== */
-router.get('/auth/google', loginLimiter, (req, res) => {
-  if (!config.google.configured) {
-    /* Google credentials are missing. Say so precisely, because the alternative
-     * is a redirect to Google that fails with `invalid_client` and sends the
-     * reader hunting in entirely the wrong place. */
-    return res.status(503).json({
-      ok: false,
-      error: 'Google Sign-In is not configured on this server.',
-      missing: [
-        config.google.clientId === '' ? 'GOOGLE_CLIENT_ID' : null,
-        config.google.clientSecret === '' ? 'GOOGLE_CLIENT_SECRET' : null,
-      ].filter(Boolean),
-      help: 'See SETUP-GOOGLE-LOGIN.md in the project root.',
-    });
-  }
-
+router.post('/auth/request-code', requestLimiter, auth.requireSameOrigin, async (req, res) => {
   if (config.auth.allowedHashes.length === 0) {
     /* Fail CLOSED. An empty allowlist means nobody is authorised - it must never
      * be read as "no restrictions". That distinction is the difference between a
      * locked door and an open one, and getting it backwards is a classic
-     * misconfiguration. */
+     * misconfiguration.
+     *
+     * This one IS safe to report plainly: it is a server misconfiguration, not a
+     * fact about any particular address, so it leaks nothing. */
     return res.status(503).json({
       ok: false,
       error: 'No accounts are authorised on this server, so nobody can sign in.',
@@ -81,68 +92,138 @@ router.get('/auth/google', loginLimiter, (req, res) => {
     });
   }
 
-  const url = auth.beginGoogleLogin(res);
-  res.redirect(url);
+  const outcome = await auth.requestLoginCode(req.body && req.body.email);
+
+  if (!outcome.accepted) {
+    if (outcome.reason === 'cooldown') {
+      return res.status(429).json({
+        ok: false,
+        error: `A code was just sent. You can request another in ${outcome.cooldownSeconds} seconds.`,
+        cooldownSeconds: outcome.cooldownSeconds,
+      });
+    }
+    // A malformed address. Safe to say so - it is about the input, not the account.
+    return res.status(422).json({ ok: false, error: outcome.reason });
+  }
+
+  auth.setCookie(res, auth.CHALLENGE_COOKIE, outcome.challengeToken, config.otp.ttlSeconds);
+
+  /* THE IDENTICAL RESPONSE, whether or not the address is authorised.
+   *
+   * Note the careful wording: "if that address is authorised". It does not claim
+   * an email was sent. Saying "code sent" for an address that gets nothing would
+   * be a lie, and a user who never receives one deserves a message that already
+   * hints why.
+   *
+   * Telling the truth here - "that address is not authorised" - would turn this
+   * endpoint into an oracle for the allowlist: type addresses until one is
+   * accepted. That would undo the whole point of storing only an HMAC of the
+   * address, because the config would be unreadable while the login form handed
+   * out the answer. */
+  res.json({
+    ok: true,
+    message:
+      'If that address is authorised, a six-digit code is on its way. ' +
+      'It expires in ' + Math.round(config.otp.ttlSeconds / 60) + ' minutes.',
+    expiresInSeconds: config.otp.ttlSeconds,
+    // So the UI can show "resend in Ns" without guessing.
+    resendAfterSeconds: config.otp.resendCooldownSeconds,
+    // Development only, and stated as such - see /auth/status.
+    codeInServerConsole: !config.smtp.configured,
+  });
 });
 
 /* ===========================================================================
- * GET /auth/google/callback  - finish
+ * POST /auth/verify-code
  * ======================================================================== */
-router.get('/auth/google/callback', loginLimiter, async (req, res) => {
-  /* Google reports user-side failures here, e.g. the person pressed Cancel on
-   * the consent screen. That is not an error worth logging loudly. */
-  if (req.query.error) {
-    console.warn(`[auth] Google returned error: ${req.query.error}`);
-    return res.redirect('/login?error=cancelled');
-  }
+router.post('/auth/verify-code', verifyLimiter, auth.requireSameOrigin, (req, res) => {
+  const outcome = auth.verifyLoginCode(req, req.body && req.body.code);
 
-  try {
-    await auth.completeGoogleLogin(req, res, {
-      code: req.query.code,
-      state: req.query.state,
-    });
-    return res.redirect('/');
-  } catch (err) {
-    /* WHAT THE USER IS TOLD vs WHAT WE RECORD.
-     *
-     * The log gets the real reason - state mismatch, bad signature, expired
-     * token, wrong audience. That is what you need at 2am.
-     *
-     * The browser gets a short code from a fixed set. Two reasons:
-     *
-     *   1. Detailed authentication errors are a gift to an attacker. "Issuer
-     *      mismatch" versus "not on the allowlist" tells them exactly how far
-     *      they got and what to change next.
-     *
-     *   2. The redirect only ever carries a code from a list we control, never
-     *      text from the error. Echoing an error message into a URL that renders
-     *      on a page is a straightforward reflected-XSS route. Fixed codes make
-     *      that impossible by construction.
-     */
-    console.error(`[auth] Login failed: ${err.message}`);
+  switch (outcome.result) {
+    case auth.VERIFY.OK:
+      auth.clearCookie(res, auth.CHALLENGE_COOKIE);
+      auth.setCookie(res, auth.SESSION_COOKIE, outcome.sessionToken, config.session.ttlSeconds);
+      return res.json({ ok: true, redirect: '/' });
 
-    if (err.code === 'NOT_ALLOWLISTED') {
-      // The one case where being specific is right: the person needs to know
-      // their account is not authorised, or they will keep retrying forever.
-      return res.redirect('/login?error=denied');
-    }
-    return res.redirect('/login?error=failed');
+    case auth.VERIFY.WRONG_CODE:
+      /* Reporting attemptsLeft is a deliberate choice, and it does help an
+       * attacker very slightly - they learn when to stop and request a fresh
+       * code. It is worth it: without the count, a real person mistyping has no
+       * idea they are two guesses from being locked out, and gets a bewildering
+       * "code expired" instead. The cap is what provides the security; hiding the
+       * number adds almost nothing. */
+      return res.status(401).json({
+        ok: false,
+        error: 'That code is not correct.',
+        attemptsLeft: outcome.attemptsLeft,
+      });
+
+    case auth.VERIFY.LOCKED:
+      return res.status(429).json({
+        ok: false,
+        error:
+          'Too many incorrect attempts. That code has been cancelled - ' +
+          'request a new one.',
+        restart: true,
+      });
+
+    case auth.VERIFY.EXPIRED:
+      return res.status(410).json({
+        ok: false,
+        error: 'That code has expired. Request a new one.',
+        restart: true,
+      });
+
+    case auth.VERIFY.NOT_ALLOWED:
+      /* The code was correct but the address is not authorised. This happens for
+       * a probe (a challenge is issued for any address - see auth.js) or if the
+       * allowlist changed mid-login.
+       *
+       * The message is deliberately the same shape as NO_CHALLENGE. Saying "the
+       * code was right but you are not allowed" would confirm both that the
+       * address is not on the allowlist AND that the attacker had the correct
+       * code - two useful facts for the price of one. */
+      return res.status(401).json({
+        ok: false,
+        error: 'That code is not valid. Request a new one.',
+        restart: true,
+      });
+
+    case auth.VERIFY.NO_CHALLENGE:
+    default:
+      return res.status(401).json({
+        ok: false,
+        error: 'No pending code for this browser. Start again.',
+        restart: true,
+      });
   }
+});
+
+/* ===========================================================================
+ * POST /auth/cancel  - "use a different address"
+ * ======================================================================== */
+router.post('/auth/cancel', auth.requireSameOrigin, (req, res) => {
+  /* Destroys the pending code rather than just forgetting the cookie. Leaving it
+   * alive would mean the address sat in cooldown for no reason, and an already-
+   * emailed code stayed valid after the user visibly abandoned it. */
+  auth.cancelChallenge(req, res);
+  res.json({ ok: true });
 });
 
 /* ===========================================================================
  * POST /auth/logout
  *
  * POST, not GET. A GET logout can be triggered by any <img src="/auth/logout">
- * on any page on the internet, which is a petty but real nuisance. It also means
- * a link prefetcher can sign you out just by hovering.
+ * on any page on the internet, and a link prefetcher can sign you out just by
+ * hovering.
  * ======================================================================== */
 router.post('/auth/logout', auth.requireSameOrigin, (req, res) => {
   const session = auth.getSession(req);
   if (session) {
-    console.log(`[auth] ${new Date().toISOString()}  LOGOUT         ${session.email}`);
+    console.log(`[auth] ${new Date().toISOString()}  LOGOUT          ${session.email}`);
   }
   auth.clearCookie(res, auth.SESSION_COOKIE);
+  auth.clearCookie(res, auth.CHALLENGE_COOKIE);
   res.json({ ok: true, redirect: '/login' });
 });
 
@@ -151,18 +232,38 @@ router.post('/auth/logout', auth.requireSameOrigin, (req, res) => {
  * ======================================================================== */
 router.get('/auth/me', (req, res) => {
   const session = auth.getSession(req);
-  if (!session) {
-    return res.status(401).json({ ok: false, signedIn: false });
-  }
-  /* Only what the page actually displays. No `sub`, no token material - the
-   * browser has no use for them, and every extra field is one more thing that
+  if (!session) return res.status(401).json({ ok: false, signedIn: false });
+
+  /* Only what the page actually displays. No internal claims, no token material -
+   * the browser has no use for them, and every extra field is one more thing that
    * could leak through a screenshot or a copied URL. */
   res.json({
     ok: true,
     signedIn: true,
     email: session.email,
-    name: session.name,
     expiresAt: new Date(session.exp * 1000).toISOString(),
+  });
+});
+
+/* ===========================================================================
+ * GET /auth/pending  - is this browser mid-login?
+ *
+ * Lets the login page restore the "enter your code" step after a refresh, instead
+ * of dumping the user back to the email field with a code already in their inbox.
+ * ======================================================================== */
+router.get('/auth/pending', (req, res) => {
+  const email = auth.pendingEmail(req);
+  if (!email) return res.json({ ok: true, pending: false });
+
+  /* Returning the address is safe: it only comes from this browser's own signed
+   * challenge cookie, so the caller already supplied it a moment ago. It reveals
+   * nothing about the allowlist - a probe for an unauthorised address gets a
+   * challenge too. */
+  res.json({
+    ok: true,
+    pending: true,
+    email,
+    resendAfterSeconds: otp.cooldownRemaining(email),
   });
 });
 
@@ -171,13 +272,20 @@ router.get('/auth/me', (req, res) => {
  * ======================================================================== */
 router.get('/auth/status', (_req, res) => {
   /* Deliberately says WHETHER things are configured and HOW MANY accounts are
-   * authorised - never which ones, and never any secret. Enough to debug a
-   * broken setup, useless to an attacker. */
+   * authorised - never which ones, and never any secret. Enough to debug a broken
+   * setup, useless to an attacker. */
   res.json({
     ok: true,
-    googleConfigured: config.google.configured,
+    loginMethod: 'email-code',
+    emailConfigured: config.smtp.configured,
+    /* True when codes go to the server console instead of an inbox. The login page
+     * shows a clear notice when this is on, because otherwise a first-time user
+     * waits for an email that is never coming. */
+    codeInServerConsole: !config.smtp.configured,
     authorizedAccountCount: config.auth.allowedHashes.length,
-    redirectUri: config.google.redirectUri,
+    codeLength: 6,
+    codeTtlMinutes: Math.round(config.otp.ttlSeconds / 60),
+    maxAttempts: config.otp.maxAttempts,
     sessionTtlHours: config.session.ttlSeconds / 3600,
   });
 });

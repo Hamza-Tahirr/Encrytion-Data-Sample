@@ -230,6 +230,21 @@ function createKeyRing(rawMasterKey) {
      * authorised address unreadable, and make every attempt visible in the log.
      */
     allowlist: deriveSubKey(master, 'login-allowlist/hmac-sha256'),
+
+    /**
+     * Hashes the six-digit login codes.
+     *
+     * The plaintext code is NEVER stored - only an HMAC of it. Same reasoning as
+     * a password: if someone dumps the process memory, reads a swap file, or the
+     * pending-code store is ever moved to a database, they get hashes rather than
+     * a set of currently-valid login codes.
+     *
+     * A six-digit code has only a million possibilities, so a plain hash would be
+     * brute-forced instantly - a laptop tries all 1,000,000 in well under a
+     * second. Keying it means an attacker cannot test even one candidate without
+     * ENCRYPTION_KEY, which is what makes hashing the code worth doing at all.
+     */
+    otp: deriveSubKey(master, 'login-code/hmac-sha256'),
   };
 
   /* Overwrite the master key in memory now that the sub-keys exist. It is not
@@ -582,9 +597,10 @@ function looksEncrypted(buffer) {
  *
  * Normalisation matters as much as it does for the blind index: the same address
  * must always produce the same hash, or a legitimate user is locked out with no
- * explanation. Google returns addresses in a consistent form, but a human typing
- * one into the authorise script might add whitespace or capitals, so we clean it
- * here rather than trusting the caller.
+ * explanation - and with nothing in the log to suggest why, since the hash simply
+ * fails to match. A person typing their address into the login form or the
+ * authorise script may add whitespace or capitals, so we clean it here rather
+ * than trusting the caller to have done it.
  */
 function allowlistHash(keys, email) {
   const normalised = String(email === null || email === undefined ? '' : email)
@@ -716,7 +732,7 @@ function verifySession(keys, token, expectedEpoch = 1) {
   return claims;
 }
 
-/** Random, URL-safe value for OAuth `state` and PKCE. */
+/** Random, URL-safe value - used for the login challenge id. */
 function randomToken(bytes = 32) {
   return crypto.randomBytes(bytes).toString('base64url');
 }

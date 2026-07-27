@@ -1699,8 +1699,15 @@ code(
     "UPLOAD_DIR=uploads\n"
     "MAX_UPLOAD_MB=5\n"
     "\n"
-    "ADMIN_USER=admin\n"
-    "ADMIN_PASSWORD=<not-used-any-more-see-Google-login>\n"
+    "# --- Login: six-digit code by email ---\n"
+    "# Leave SMTP blank and login still works - the code is printed to the\n"
+    "# server console. See SETUP-EMAIL-LOGIN.md\n"
+    "SMTP_HOST=\n"
+    "SMTP_USER=\n"
+    "SMTP_PASSWORD=\n"
+    "\n"
+    "# Who may sign in. HMAC hashes, never addresses.\n"
+    "AUTHORIZED_USERS=<npm run authorize -- you@example.com>\n"
     "\n"
     "RATE_LIMIT_MAX=10\n"
     "RATE_LIMIT_WINDOW_MINUTES=15",
@@ -1809,7 +1816,7 @@ code(
     "  connected as   : HamzaTahir@%\n"
     "\n"
     "  Form           : http://localhost:3000/\n"
-    "  Admin panel    : http://localhost:3000/admin\n"
+    "  Admin login    : (there is no admin panel - it was removed)\n"
     "  Health check   : http://localhost:3000/api/health\n"
     "\n"
     "  Press Ctrl+C to stop."
@@ -1834,8 +1841,7 @@ table(
     ["URL", "What it is"],
     [
         ["`http://localhost:3000/`", "**The public form.** This is what candidates see."],
-        ["`http://localhost:3000/admin`", "**The admin panel.** Asks for a username "
-         "and the Google account you authorised."],
+        ["`/admin`, `/api/admin/*`", "**Nothing. 404.** The admin panel was deleted - routes, HTML, CSS and JS. Data is read with local tools instead: `npm run db:show`."],
         ["`http://localhost:3000/api/health`", "A machine-readable status check. "
          "Returns JSON. Useful for confirming the database link without opening the UI."],
     ],
@@ -1884,15 +1890,14 @@ numbered("First name `Hamza`, last name `Tahir`, email `hamza@example.com`")
 numbered("Drag `test-fixtures/sample-cv.pdf` onto the drop zone. The box turns "
          "green and shows the filename and size.")
 numbered("Click **Submit my CV**. You get a green confirmation.")
-numbered("Open `http://localhost:3000/` and sign in with your authorised Google account. "
+numbered("Open `http://localhost:3000/`. You are sent to the login page - enter your authorised address, then the six-digit code (printed in the terminal if SMTP is not set). "
          "The row is there. Click **Download** and the PDF comes back.")
 
 h3("B. A returning candidate sends an updated CV")
 numbered("Same three fields, exactly the same email.")
 numbered("This time attach `updated-cv.pdf`.")
 numbered("The message says your CV was **added to your existing record**.")
-numbered("In the admin panel the CV count shows **2** as a clickable badge. Click "
-         "it to expand and see both versions, newest first.")
+numbered("Confirm the second version was stored, with `npm run db:show` - the candidate now shows a cv_count of 2.")
 numbered("Confirm no duplicate person was created:")
 code("SELECT COUNT(*) FROM candidates WHERE email = 'hamza@example.com';   -- 1")
 
@@ -1921,8 +1926,7 @@ numbered("Attach `oversized.pdf` - rejected with a size message.")
 
 h3("F. Unicode")
 numbered("Submit with first name `Ù…Ø­Ù…Ø¯` and last name `Ø·Ø§ÛØ±`.")
-numbered("Check the admin panel - it displays correctly, not as `????`. That is "
-         "`utf8mb4` doing its job.")
+numbered("Run `npm run db:show` - it displays correctly, not as `????`. That is `utf8mb4` doing its job.")
 
 h2("The automated test suite")
 
@@ -2029,9 +2033,9 @@ code(
     "|-- public/                 Served to ANYONE - nothing sensitive in here\n"
     "|   |-- index.html          The CV form\n"
     "|   |-- css/style.css       Form styling (light + dark)\n"
-    "|   |-- css/admin.css       Admin styling\n"
+    "|   |-- css/login.css       Login page styling\n"
     "|   |-- js/form.js          Client-side validation, drag & drop, submit\n"
-    "|   `-- js/admin.js         Fetches and renders the submissions table\n"
+    "|   `-- js/login.js         Two-step login: email, then the code\n"
     "|\n"
     "|-- private/\n"
     "|   `-- admin.html          NOT in public/ - only served after auth\n"
@@ -2375,15 +2379,26 @@ table(
         ["**Length caps matching the columns**",
          "`ER_DATA_TOO_LONG` errors, and truncated data.",
          "`src/validators.js`"],
-        ["**Clamped `?limit=` and `?page=`**",
-         "`?limit=99999999` serialising the whole table into one response.",
-         "`src/routes/admin.js`"],
-        ["**Escaped `LIKE` wildcards**",
-         "A search for `%` matching every row.",
-         "`src/routes/admin.js`"],
+        ["**Rate limiting on submissions and on login**",
+         "A script posting thousands of CVs, or requesting thousands of login codes. "
+         "The code request limit is what the brute-force arithmetic depends on.",
+         "`src/routes/submissions.js`, `auth.js`"],
+        ["**A six-digit code is never stored in plaintext**",
+         "A memory dump or a future database-backed store handing over a set of "
+         "currently-valid login codes. Only a keyed HMAC is kept.",
+         "`src/otp.js`"],
     ],
     widths=[1.85, 3.05, 1.5],
 )
+
+callout("note", "Two entries that used to be here are gone with the admin panel", [
+    "The pagination clamp (`?limit=99999999`) and the `LIKE` wildcard escaping both "
+    "protected the admin dashboard's search and listing. Those endpoints no longer "
+    "exist, so neither protection is needed - there is nothing left to paginate or "
+    "search over HTTP.",
+    "Worth noting because it is the cleanest kind of security fix: the defence was "
+    "not improved, the feature that needed defending was removed.",
+])
 
 h2("Output handling")
 
@@ -2391,19 +2406,21 @@ table(
     ["Protection", "Stops", "Where"],
     [
         ["**`textContent`, never `innerHTML`**",
-         "**Stored XSS.** A name like `<img src=x onerror=...>` would execute "
-         "inside your authenticated admin session and could post the whole "
-         "candidate list to an attacker's server. `textContent` sets text, full "
+         "**Reflected and stored XSS.** A value like `<img src=x onerror=...>` would "
+         "execute inside your authenticated session. `textContent` sets text, full "
          "stop - the browser never parses it as markup.",
-         "`public/js/admin.js`, `form.js`"],
+         "`public/js/form.js`, `login.js`"],
+        ["**Login errors are CODES, not text**",
+         "**Reflected XSS via the URL.** Redirecting to `/login?message=...` and "
+         "rendering that message lets anyone put content on your login page with a "
+         "crafted link. The server sends a short code; the text lives in the client, "
+         "where an attacker cannot influence it.",
+         "`public/js/login.js`"],
         ["**Content-Security-Policy**",
          "Injected scripts running even if they reach the page. This is why there "
-         "is not one inline `<script>` or `onclick` in the HTML.",
+         "is not one inline `<script>` or `onclick` in the HTML - and why the login "
+         "page loads no third-party script at all.",
          "`src/server.js`"],
-        ["**CSV formula-injection guard**",
-         "A surname like `=cmd|'/c calc'!A1` executing when you open the export in "
-         "Excel. Prefixing with `'` makes Excel treat it as text.",
-         "`src/routes/admin.js`"],
         ["**Generic 500 error messages**",
          "Stack traces, SQL and file paths leaking to visitors - a free map of "
          "your system. Full detail still goes to your terminal.",
@@ -2420,18 +2437,33 @@ h2("Authentication and headers")
 table(
     ["Protection", "Stops", "Where"],
     [
-        ["**Admin panel behind Basic auth**",
-         "The public reading every name, email and CV. An admin page with no auth "
-         "is not \"unfinished\", it is a live data breach.",
-         "`src/routes/admin.js`"],
+        ["**The whole app behind a login**",
+         "The public reading every name, email and CV. Not just an admin area - the "
+         "CV form too. An anonymous visitor reaches the login page and the health "
+         "check, nothing else.",
+         "`src/auth.js`"],
+        ["**The admin panel was DELETED**",
+         "Any web endpoint that returns decrypted data. Removed rather than "
+         "protected: a route that exists can be reached by a middleware mistake, "
+         "code that does not exist cannot.",
+         "n/a - it is gone"],
+        ["**Five attempts, then the code is destroyed**",
+         "Brute forcing a six-digit code. A million possibilities fall in under a "
+         "second without this; with it, roughly a year.",
+         "`src/otp.js`"],
         ["**`crypto.timingSafeEqual`**",
          "**Timing attacks.** `a === b` stops at the first differing character, so "
-         "rejection speed leaks how much of the password was right. Measured enough "
-         "times, that recovers it.",
-         "`src/routes/admin.js`"],
-        ["**Identical error for bad user and bad password**",
-         "Confirming that a username exists, which halves an attacker's work.",
-         "`src/routes/admin.js`"],
+         "rejection speed leaks how much of the secret was right. Measured enough "
+         "times, that recovers it. Used for codes, MACs and session signatures.",
+         "`src/otp.js`, `src/crypto.js`"],
+        ["**Identical reply for authorised and unauthorised addresses**",
+         "The login form becoming an oracle for the allowlist. The email send is "
+         "deliberately not awaited, so the timing matches too.",
+         "`src/auth.js`"],
+        ["**Five attempts, then the code is destroyed**",
+         "Brute forcing a six-digit code. A million possibilities fall in a "
+         "second without this; with it, about a year.",
+         "`src/otp.js`"],
         ["**helmet security headers**",
          "Clickjacking, MIME sniffing, referrer leakage.",
          "`src/server.js`"],
@@ -2579,10 +2611,9 @@ code("Too many submissions from this network. Please try again later.")
 para("The rate limiter. Either wait 15 minutes, restart the server (the counter "
      "is in memory), or raise `RATE_LIMIT_MAX` in `.env`.")
 
-h2("The admin panel keeps asking for the password")
+h2("Login problems")
 
-bullet("Check `ADMIN_USER` and `ADMIN_PASSWORD` in `.env`, and that you restarted "
-       "after editing it.")
+bullet("**No code arrives.** Is the address on the allowlist? An unauthorised address gets the same on-screen message but no code, deliberately. Check with `npm run authorize -- --check <email>`.")
 bullet("Browsers cache Basic auth credentials aggressively. To force a fresh "
        "prompt, close **all** windows for the site, or use a private window.")
 
@@ -2628,7 +2659,7 @@ para("Wrong length. It must be 64 hex characters. A common cause is copying the 
      "validated at startup precisely so this fails loudly rather than producing "
      "encryption that protects nothing.")
 
-h3("[INTEGRITY CHECK FAILED] in the admin panel")
+h3("[INTEGRITY CHECK FAILED] from npm run db:show")
 para("The row's HMAC does not match its ciphertext. Two possible causes:")
 bullet("**Someone edited the row directly in the database.** Even a well-meant "
        "`UPDATE` in Workbench will do it - the application cannot recompute a MAC "
@@ -2780,10 +2811,10 @@ code(
 para("And in `public/js/form.js`, add it to the FormData:")
 code("body.append('phone', document.getElementById('phone').value.trim());")
 
-h2("Step 5: show it in the admin panel")
+h2("Step 5: show it when you read the data")
 
 para("Add the column to the view in `db/01_schema.sql`, re-run `npm run db:setup`, "
-     "then add a `<th>` in `private/admin.html` and a cell in `buildRow()`:")
+     "then add it to the SELECT and the console.table in `scripts/show-data.js`:")
 code(
     "tr.appendChild(cell(row.phone || '\\u2014', 'cell-muted'));\n"
     "//                            em dash when there is no value\n"
@@ -2808,7 +2839,7 @@ table(
          "`src/fileSignature.js`. Do **not** just add the extension - that would "
          "bypass the byte check entirely."],
         ["Change the port", "`PORT=8080` in `.env`."],
-        ["Rows per admin page", "Change `limit: 25` in `public/js/admin.js`."],
+        ["How long a login code lasts", "`OTP_TTL_MINUTES` in `.env`."],
         ["Loosen or tighten rate limiting", "`RATE_LIMIT_MAX` in `.env`."],
         ["Email yourself on each submission",
          "Add `nodemailer`, and send **after** the transaction commits. Never "
