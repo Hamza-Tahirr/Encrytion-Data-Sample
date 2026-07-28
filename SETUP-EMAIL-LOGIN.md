@@ -7,36 +7,45 @@ In development, SMTP is optional: the code is printed in the server console and
 an encrypted copy is appended to `logs/login-codes.enc`. In production, SMTP is
 mandatory because anyone watching the live console could use a printed code.
 
+Login settings are stored in `.env.vault`, not a runtime plaintext `.env`.
+Configuration-dependent npm commands prompt for the local vault password with
+terminal echo disabled. Use the npm commands: a direct
+`node src/server.js` launch fails because it bypasses the vault launcher.
+
 ## Authorise an address
 
 `AUTHORIZED_USERS` does not store allowlisted addresses in plaintext. It stores
 a keyed HMAC derived from the current `ENCRYPTION_KEY`.
 
-Generate an entry:
+After vault cutover, securely add the first or another address:
 
 ```powershell
-npm run authorize -- someone@example.com
+npm run vault:authorize
 ```
 
-Copy the printed `AUTHORIZED_USERS=...` line into `.env`, then restart the
-server. If entries already exist, the command prints a combined comma-separated
-line that preserves them.
+The command accepts no arguments. It prompts with terminal echo disabled for the
+vault password and address, prints neither, and stores only the derived HMAC. It
+opens and updates the application vault only; the administrator vault is neither
+opened nor changed. It self-checks the candidate envelope, takes the supported
+updater lock, rechecks the generation immediately before an atomic rename, and
+then verifies the published bytes. Restart the app after a successful update.
 
-Useful checks:
+During the confirmed one-time migration, preserve the already-provisioned
+`AUTHORIZED_USERS` HMACs in the staging `.env` before `npm run vault:seal`.
+For a new installation, an empty list fails closed and authorises nobody; finish
+the verified cutover, then run `npm run vault:authorize`. Do not recreate `.env`.
 
-```powershell
-npm run authorize -- --check someone@example.com
-npm run authorize -- --list
-```
-
-`--list` can show only the HMACs and count. The original addresses are not
-recoverable from the configuration. An empty or malformed `AUTHORIZED_USERS`
+The original addresses are not recoverable from configuration. There is no
+email-in-argv inspection command: rerunning `vault:authorize` with the same
+hidden address reports `UNCHANGED`. An empty or malformed `AUTHORIZED_USERS`
 list authorises nobody.
 
 The allowlist is checked again before a session is issued and on every
-authenticated request. Removing an entry and restarting prevents that address's
-existing session from passing its next request. Increment `SESSION_EPOCH` in
-`.env` to invalidate every existing session at once.
+authenticated request. The updater only appends. Once a future audited reseal
+removes an entry, restarting prevents that address's existing session from
+passing its next request. During initial staging, incrementing `SESSION_EPOCH`
+invalidates every existing session at once. After cutover, removals or epoch
+changes require that future audited reseal workflow.
 
 Do not change `ENCRYPTION_KEY` to revoke a user. Key rotation is intentionally
 disabled because the key also protects all stored data, audit history, login
@@ -49,9 +58,10 @@ npm run key:rotate -- --help
 for the fail-closed safety explanation.
 
 `TEST_ALLOWED_EMAIL` is an optional test convenience, not part of the allowlist
-design. It is a plaintext address. Prefer the synthetic
-`npm run test:e2e:isolated` flow; if the variable is used for a direct local test
-or `mail:test`, remove it from deployed configuration afterwards.
+design. Its value is an address, but it is encrypted at rest inside the app
+vault. Prefer the synthetic `npm run test:e2e:isolated` flow. If it is used in
+initial staging for a direct local test or `mail:test`, leave it blank before
+sealing deployed configuration; later changes require the audited reseal path.
 
 ## Development login without SMTP
 
@@ -61,6 +71,9 @@ or `mail:test`, remove it from deployed configuration afterwards.
    ```powershell
    npm start
    ```
+
+   Enter the locally held vault password when prompted. It is not the emailed
+   six-digit login code.
 
 3. Open <http://localhost:3000/>, enter the address and request a code.
 4. Read the six-digit code in the terminal running the server.
@@ -96,7 +109,8 @@ Anyone who can watch it can sign in. Therefore:
 
 ## Configure SMTP
 
-Set these values in the git-ignored `.env` and restart:
+Set these values in the one-time `.env` staging file before
+`npm run vault:seal`:
 
 ```dotenv
 SMTP_HOST=smtp.example.com
@@ -113,6 +127,9 @@ STARTTLS upgrade with TLS 1.2 or newer. A server that cannot upgrade is refused.
 
 The sender normally must be the authenticated mailbox or a sender/domain already
 verified with the provider.
+
+After `npm run vault:cutover`, the values live only in `.env.vault`. Do not
+recreate `.env` to change SMTP; wait for/use a future audited reseal workflow.
 
 ### Gmail or Google Workspace
 
@@ -173,7 +190,7 @@ Send a real test message:
 npm run mail:test -- recipient@example.com
 ```
 
-Or set `TEST_ALLOWED_EMAIL` in `.env` and run:
+If `TEST_ALLOWED_EMAIL` was included during the initial vault staging, run:
 
 ```powershell
 npm run mail:test
@@ -232,6 +249,10 @@ SESSION_TTL_HOURS=8
 SESSION_EPOCH=1
 ```
 
+These examples describe values to finalize before the initial seal. After
+cutover they are authenticated encrypted vault values, not an invitation to
+recreate `.env`.
+
 Other properties:
 
 - The pending code is stored only as an HMAC keyed with the OTP subkey.
@@ -286,10 +307,17 @@ complete.
 
 | Symptom | Check |
 |---|---|
+| Command says secure runtime configuration is not installed | Use the documented `npm` command, not a direct `node ...` launch |
+| Vault authentication fails | Re-enter the same local vault password; it is never accepted in argv or an environment variable |
+| Command requires a local interactive terminal | Run it in a real TTY so password entry can be hidden; there is no echoing fallback |
+| Vault seal was interrupted | Rerun `npm run vault:seal`; a marker-only or one-vault state resumes. Before cutover, use `npm run vault:seal -- --abort` only when staging values must be corrected |
+| Vault check says plaintext deletion is pending | Complete the documented read-only checks, then run `npm run vault:cutover` |
+| Vault check says cutover was interrupted | Rerun `npm run vault:cutover`; its durable per-source state resumes the authorized deletion |
+| Nobody can sign in after a new cutover | Run `npm run vault:authorize`, enter both requested values locally, then restart |
 | Server refuses startup and mentions production/SMTP | Production cannot use the console fallback. Configure `SMTP_HOST` and credentials |
 | Server refuses startup and mentions audit integrity | Run `npm run audit:verify`; do not bypass or reset the chain |
 | Login request returns audit unavailable | Restore database/checkpoint availability and verify the chain before retrying |
-| No email and no console code | Confirm the address with `npm run authorize -- --check <email>` |
+| No email and no console code | Rerun `npm run vault:authorize`; it reports `UNCHANGED` if that hidden address is already allowed |
 | Console code appears but disk file is unreadable text | Expected: `logs/login-codes.enc` is encrypted binary |
 | SMTP startup status says invalid login | Check provider username/password; use an app password where required |
 | SMTP connects but test mail is rejected | Verify `SMTP_FROM` and the recipient; inspect provider sender/domain policy |
@@ -304,17 +332,40 @@ Useful checks:
 
 ```powershell
 curl http://localhost:3000/auth/status
-npm run authorize -- --list
 npm run test:auth
 npm run audit:verify
 ```
+
+## Vault-password limitations
+
+The vault password is entered locally for each configuration-dependent npm
+invocation. The same password opens the separate app and admin vaults in this
+confirmed workflow, but the web process decrypts only the app vault. The
+password is never a valid command-line argument or environment setting and
+should never be placed in a script, log, Git or chat.
+
+This is encryption at rest, not Windows-login authentication. A keylogger,
+debugger, injected dependency, operating-system administrator or malicious
+process running as the same user may capture the password or decrypted
+configuration from process memory. Losing the password may make
+`ENCRYPTION_KEY`, stored CVs, audit history and encrypted backups unrecoverable,
+so retain an offline copy separately from the vault and backups.
+
+`npm run vault:cutover` atomically captures each exact staging generation under a
+fixed pending-delete path, compares it again, durably authorizes deletion and
+only then unlinks it. This ordinary deletion does not promise secure erasure:
+SSD wear leveling, snapshots, backup tools, antivirus quarantine or free-space
+remnants may retain old plaintext bytes.
 
 ## Before internet exposure
 
 - Use HTTPS and `NODE_ENV=production`.
 - Configure SMTP; never expose the development console fallback.
 - Use a verified sender/domain and appropriate SPF, DKIM and DMARC policy.
-- Protect `.env` and keep `.env.admin` outside the web process.
+- Complete `npm run vault:cutover`; plaintext `.env` and `.env.admin` must not
+  remain.
+- Keep `.env.vault` and `.env.admin.vault` local and out of Git. The web launcher
+  must continue to unlock only the app vault.
 - Keep rate limits and monitor `login.code_locked`, `login.denied` and delivery
   failures.
 - Schedule audit verification and send failures to an independently protected

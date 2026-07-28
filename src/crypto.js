@@ -48,7 +48,7 @@
  * ===========================================================================
  *  KEY SEPARATION (why one key becomes eleven)
  * ===========================================================================
- * `.env` holds ONE master key. From it we derive eleven separate sub-keys with
+ * The encrypted app vault holds ONE master key. From it we derive eleven separate sub-keys with
  * HKDF (RFC 5869), each labelled with its purpose:
  *
  *   ENCRYPTION key   -> encrypts field values and file contents
@@ -121,7 +121,7 @@ const FILE_MAGIC = Buffer.from('CVENC\x01', 'ascii'); // 6 bytes
  * ======================================================================== */
 
 /**
- * Parse the master key from its .env representation into 32 raw bytes.
+ * Parse the master key from its configuration representation into 32 raw bytes.
  *
  * Accepts either 64 hex characters or 44 base64 characters, because both are
  * common and it is friendlier than insisting on one.
@@ -133,7 +133,7 @@ const FILE_MAGIC = Buffer.from('CVENC\x01', 'ascii'); // 6 bytes
 function parseMasterKey(raw) {
   if (typeof raw !== 'string' || raw.trim() === '') {
     throw new Error(
-      'ENCRYPTION_KEY is missing from .env.\n' +
+      'ENCRYPTION_KEY is missing from the unlocked app vault.\n' +
         '  Generate one with:  npm run keygen'
     );
   }
@@ -160,7 +160,7 @@ function parseMasterKey(raw) {
   }
 
   /* Reject an all-zero key. It is a valid AES key mathematically, but in
-   * practice it means a placeholder was left in .env or a buffer was never
+   * practice it means a placeholder was left in configuration or a buffer was never
    * filled - and it would be the first key any attacker tries. */
   if (key.every((byte) => byte === 0)) {
     throw new Error('ENCRYPTION_KEY is all zero bytes. Generate a real one: npm run keygen');
@@ -230,7 +230,7 @@ function createKeyRing(rawMasterKey) {
      * login time.
      *
      * WHY HMAC AND NOT A PLAIN SHA-256? Because a company email address is
-     * guessable. Someone who finds `sha256("...")` in .env could generate hashes
+     * guessable. Someone who finds `sha256("...")` in configuration could generate hashes
      * for every plausible name at that domain - firstname.lastname@company.com and
      * a few hundred variants - and match in seconds. That is a dictionary attack,
      * and a plain hash gives no protection against it.
@@ -240,7 +240,7 @@ function createKeyRing(rawMasterKey) {
      * rather than merely encoded.
      *
      * WHAT THIS DOES NOT DO, stated plainly: it does not stop someone who can
-     * EDIT .env from adding their own hash. Nothing can - whoever controls the
+     * control the deployment from adding their own hash. Nothing can - whoever controls the
      * deployment controls the application. What it does is make the existing
      * authorised address unreadable, and make every attempt visible in the log.
      */
@@ -323,7 +323,7 @@ function createKeyRing(rawMasterKey) {
    * in which a crash dump or a memory-scraping process could capture it.
    *
    * Be clear-eyed about how much this achieves: JavaScript strings are
-   * immutable and garbage-collected, so the original .env string may still
+   * immutable and garbage-collected, so the original configuration string may still
    * linger elsewhere. This is a cheap, partial measure, not a guarantee. */
   master.fill(0);
 
@@ -387,10 +387,10 @@ function decryptField(keys, ct, iv) {
     return Buffer.concat([decipher.update(ctBuf), decipher.final()]).toString('utf8');
   } catch (err) {
     /* The overwhelmingly likely cause is the wrong key - someone changed
-     * ENCRYPTION_KEY in .env while encrypted data already existed. OpenSSL's
+     * ENCRYPTION_KEY while encrypted data already existed. OpenSSL's
      * own message ("bad decrypt") does not hint at that at all, so we say it. */
     throw new Error(
-      'Decryption failed. The ENCRYPTION_KEY in .env does not match the key ' +
+      'Decryption failed. The ENCRYPTION_KEY in the app vault does not match the key ' +
         'this data was encrypted with, or the row has been corrupted. ' +
         `(underlying error: ${err.message})`
     );
@@ -936,7 +936,7 @@ function b64u(buffer) {
  * @param {object} claims  Anything JSON-serialisable. Keep it small - it travels
  *                         on every request.
  * @param {number} ttlSeconds
- * @param {number} epoch   Bumping this in .env invalidates every existing token.
+ * @param {number} epoch   Bumping this in the app vault invalidates every existing token.
  */
 function signSession(keys, claims, ttlSeconds, epoch = 1) {
   const nowSeconds = Math.floor(Date.now() / 1000);
@@ -1022,7 +1022,7 @@ function generateMasterKey() {
 /**
  * The AES key MySQL needs, as uppercase hex for UNHEX().
  *
- * This is the derived ENCRYPTION sub-key, not the master key from .env. Handing
+ * This is the derived ENCRYPTION sub-key, not the master key from the vault. Handing
  * out the sub-key rather than the master is deliberate: it is the least
  * authority that gets the job done. Someone with this can decrypt field values,
  * but cannot compute blind indexes or forge MACs.

@@ -61,7 +61,7 @@ const pool = mysql.createPool({
 /* The web process is allowed exactly these database capabilities and no more.
  *
  * This is checked at startup against SHOW GRANTS. Keeping the check here matters:
- * a carefully written provisioning script is not proof that .env still points at
+ * a carefully written provisioning script is not proof that the unlocked app vault still points at
  * the restricted account six months later. If somebody accidentally puts an
  * administrator back into DB_USER, the safest behaviour is to refuse to open the
  * HTTP port and explain why.

@@ -124,7 +124,6 @@
 
 const { execFile } = require('node:child_process');
 const fsp = require('node:fs/promises');
-const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const zlib = require('node:zlib');
@@ -134,11 +133,40 @@ const backupFormat = require('./lib/backup-format');
 
 const execFileAsync = promisify(execFile);
 
+const MYSQLDUMP_ENV_ALLOWLIST = new Set([
+  'COMSPEC',
+  'LANG',
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'TEMP',
+  'TMP',
+  'TZ',
+  'WINDIR',
+]);
+
+function buildMysqldumpEnvironment(password) {
+  const childEnvironment = Object.create(null);
+  for (const [key, value] of Object.entries(process.env)) {
+    const folded = key.toUpperCase();
+    if (
+      typeof value === 'string' &&
+      (MYSQLDUMP_ENV_ALLOWLIST.has(folded) || folded.startsWith('LC_'))
+    ) {
+      childEnvironment[key] = value;
+    }
+  }
+  if (typeof password === 'string') {
+    childEnvironment.MYSQL_PWD = password;
+  }
+  return childEnvironment;
+}
+
 /* The project's own modules are loaded inside a try/catch rather than at the
  * usual top level, and the reason is requirement-driven: src/config.js throws
  * when ENCRYPTION_KEY is missing, and an uncaught module-load error would print a
  * stack trace instead of an explanation. Recording the failure here lets --help
- * still work with a broken .env - which is precisely when somebody needs to read
+ * still work with unavailable configuration - which is precisely when somebody needs to read
  * it - and lets refuse() below translate the error into instructions. */
 let config = null;
 let cryptoModule = null;
@@ -326,10 +354,12 @@ const WINDOWS_MYSQLDUMP_PATHS = [
  */
 async function findMysqldump() {
   const candidates = ['mysqldump', ...WINDOWS_MYSQLDUMP_PATHS];
+  const childEnvironment = buildMysqldumpEnvironment();
 
   for (const candidate of candidates) {
     try {
       const { stdout } = await execFileAsync(candidate, ['--version'], {
+        env: childEnvironment,
         windowsHide: true,
         timeout: 15_000,
       });
@@ -344,25 +374,6 @@ async function findMysqldump() {
   }
 
   return null;
-}
-
-/**
- * Escape a value for a MySQL option file.
- *
- * Two traps live in this one line, and both silently produce a WRONG password
- * rather than an error:
- *
- *   * "#" starts a comment in an option file. An unquoted password of "p#ss"
- *     would be read as "p", and the dump would fail with access denied while the
- *     password in .env is perfectly correct.
- *   * inside a quoted value, backslash is an escape character (\s is a space,
- *     \t a tab), so a password containing a backslash must have it doubled or it
- *     turns into something else entirely.
- *
- * Quoting and escaping both characters makes any password work verbatim.
- */
-function optionFileValue(raw) {
-  return `"${String(raw).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
 /**
@@ -381,58 +392,23 @@ function optionFileValue(raw) {
  * observer. mysqldump itself prints a warning about it, which people learn to
  * silence rather than heed.
  *
- * MYSQL_PWD WAS ALSO REJECTED, and it is worth saying why, because it is the
- * usual "secure" suggestion. It is better than argv - environment blocks are not
- * world-readable on modern Windows or Linux - but it is not good:
+ * There is no portable mysqldump password pipe. A defaults-extra-file avoids the
+ * process environment but leaves a plaintext credential file behind after a
+ * hard kill or power loss. This workflow prioritizes zero at-rest residue: the
+ * password is placed only in the mysqldump child's MYSQL_PWD environment and is
+ * removed from the JavaScript environment object as soon as that child exits. The
+ * child receives only a small OS/runtime allowlist, locale settings, and that
+ * one password; unrelated ambient tokens are not inherited.
  *
- *   * the value is INHERITED by every child process mysqldump spawns, so it
- *     travels further than intended;
- *   * a privileged process, and anything running as the same user, can read
- *     another process's environment (/proc/<pid>/environ, or ReadProcessMemory
- *     on the PEB) - so it protects against other users, not against a local
- *     compromise of this account;
- *   * MySQL's own documentation calls it insecure and says so explicitly.
- *
- * WHAT WE DO INSTEAD: write a temporary option file containing [client] with the
- * credentials, hand mysqldump --defaults-extra-file=<path>, and delete the file
- * in a finally block. The secret then exists in exactly one place, on disk, for
- * the duration of one dump, in a directory only this user can open - and never in
- * a process list, never in an environment block, never in a shell history.
- *
- * TWO DETAILS THAT ARE EASY TO GET WRONG:
- *
- *   * --defaults-extra-file MUST BE THE FIRST ARGUMENT. MySQL's client library
- *     processes the defaults options before anything else on the command line and
- *     rejects them anywhere but first. Put it second and you get
- *     "unknown variable", which reads like a typo rather than an ordering rule.
- *   * The file is created inside a fresh 0700 directory from mkdtemp rather than
- *     as a predictable name in the shared temp directory. On Unix that closes a
- *     symlink race - an attacker who pre-creates /tmp/cvbak.cnf as a link to a
- *     file they can read would otherwise receive the password. On Windows the
- *     per-user %TEMP% already carries a restrictive ACL and file modes are
- *     largely advisory, so there the private directory buys tidiness rather than
- *     protection. Both are cheap; state which is which rather than implying the
- *     mode does work it does not do.
+ * This is still readable by the same Windows account, a debugger, or an OS
+ * administrator while mysqldump is alive. That is the same live-unlock boundary
+ * as this Node process's memory; the vault does not claim to resist it. The
+ * password is never in argv, a shell history, Git, a log, or a temporary file.
  */
 async function dumpWithMysqldump(command) {
-  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cvbak-'));
-  const optionFile = path.join(tempDir, 'client.cnf');
-  let operationError = null;
+  const childEnvironment = buildMysqldumpEnvironment(config.db.password);
 
   try {
-    await fsp.writeFile(
-      optionFile,
-      '# Temporary. Written by npm run db:backup, deleted immediately afterwards.\n' +
-        '[client]\n' +
-        `user=${optionFileValue(config.db.user)}\n` +
-        `password=${optionFileValue(config.db.password)}\n` +
-        `host=${optionFileValue(config.db.host)}\n` +
-        `port=${config.db.port}\n`,
-      /* 0600 - owner read/write only. Honoured on Unix; on Windows the mode is
-       * mostly ignored, which is why the containing directory matters more. */
-      { encoding: 'utf8', mode: 0o600 }
-    );
-
     /* --single-transaction  a consistent snapshot without locking the tables, so
      *                      the web app keeps serving while the dump runs. It
      *                      also implies --lock-tables=false, so no LOCK TABLES
@@ -463,7 +439,12 @@ async function dumpWithMysqldump(command) {
      * name. --databases would hard-code cv_collector into the archive and make
      * restoring into a staging copy a manual edit. */
     const baseArgs = [
-      `--defaults-extra-file=${optionFile}`, // MUST stay first - see above
+      // This must be the first option. It prevents mysqldump from loading user
+      // or machine option files that sit outside the password-vault boundary.
+      '--no-defaults',
+      `--user=${config.db.user}`,
+      `--host=${config.db.host}`,
+      `--port=${config.db.port}`,
       '--single-transaction',
       '--hex-blob',
       '--complete-insert',
@@ -489,8 +470,9 @@ async function dumpWithMysqldump(command) {
          * - a truncated dump that reports success is the worst possible outcome
          * here, so the limit is raised well past any plausible size rather than
          * tuned. */
-        maxBuffer: 512 * 1024 * 1024,
-        windowsHide: true,
+          maxBuffer: 512 * 1024 * 1024,
+          windowsHide: true,
+          env: childEnvironment,
           timeout: 10 * 60 * 1000,
         }
       );
@@ -506,31 +488,9 @@ async function dumpWithMysqldump(command) {
       triggers: false,
       warnings,
     };
-  } catch (err) {
-    operationError = err;
-    throw err;
   } finally {
-    /* ALWAYS, including after a failure or a timeout. This file holds the
-     * database password in cleartext; leaving one behind in the temp directory
-     * because the dump threw would turn a transient error into a lasting
-     * disclosure. rm -r removes the file and the directory in one call. A cleanup
-     * failure is never silent: on a successful dump it fails the backup, and on
-     * an already-failed dump it is attached to that original error. */
-    try {
-      await fsp.rm(tempDir, { recursive: true, force: true });
-    } catch (cleanupError) {
-      const warning =
-        `Temporary MySQL credentials could not be removed from ${tempDir}: ` +
-        cleanupError.message;
-      if (operationError) {
-        operationError.message += `\n${warning}`;
-        operationError.credentialCleanupFailed = true;
-      } else {
-        const failure = new Error(warning);
-        failure.code = 'ERR_CREDENTIAL_CLEANUP';
-        throw failure;
-      }
-    }
+    childEnvironment.MYSQL_PWD = '';
+    delete childEnvironment.MYSQL_PWD;
   }
 }
 
@@ -1193,12 +1153,12 @@ async function main() {
         'Writing it unencrypted is not offered: the manifest alone lists every',
         '  filename and size, and the dump exposes blind indexes in the clear.',
         'Generate a key with:  npm run keygen',
-        'Then put it in .env as:  ENCRYPTION_KEY=<the value>',
+        'For initial setup, put it in the staging .env before sealing the vault.',
         `(the underlying error was: ${startupError.message.split('\n')[0]})`,
       ]);
     }
     refuse(`the configuration could not be loaded. ${startupError.message}`, [
-      'Copy .env.example to .env and fill it in, if you have not already.',
+      'Complete the documented staging and password-vault setup first.',
     ]);
   }
 
@@ -1206,7 +1166,7 @@ async function main() {
     refuse('ENCRYPTION_ENABLED is false, so there is no key ring to seal with.', [
       'That setting exists only so scripts/migrate-encrypt.js can convert old',
       '  plaintext rows. It is not a supported state to run backups in.',
-      'Set ENCRYPTION_ENABLED=true in .env (or remove the line - true is the default).',
+      'Set ENCRYPTION_ENABLED=true through the documented vault workflow.',
     ]);
   }
 
@@ -1283,7 +1243,6 @@ async function main() {
       try {
         dump = await dumpWithMysqldump(found.command);
       } catch (err) {
-        if (err.code === 'ERR_CREDENTIAL_CLEANUP' || err.credentialCleanupFailed) throw err;
         /* mysqldump was there and failed. Say exactly what went wrong and what to
          * do, then fall back rather than leaving the operator with no backup at
          * all - but never silently: an operator who is not told they got the
@@ -1536,7 +1495,7 @@ function reportFailure(err) {
     console.error('  - Is the MySQL service running? Check services.msc for MySQL80.');
     console.error(`  - Is the port right? This project defaults to 3307, not 3306.`);
   } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
-    console.error(`  MySQL refused the login. Check DB_USER and DB_PASSWORD in .env.`);
+    console.error(`  MySQL refused the login. Check DB_USER and DB_PASSWORD in the app vault.`);
   } else if (err.code === 'ER_NO_SUCH_TABLE') {
     console.error('  A table is missing. Create the schema first:  npm run db:setup');
   } else if (err.code === 'EACCES' || err.code === 'EPERM') {
@@ -1548,9 +1507,6 @@ function reportFailure(err) {
   } else if (err.code === 'ENOSPC') {
     console.error('  The disk is full. The temporary partial archive was removed and the final');
     console.error('  filename was never published. Free some space and run it again.');
-  } else if (err.code === 'ERR_CREDENTIAL_CLEANUP' || err.credentialCleanupFailed) {
-    console.error('  A temporary file containing MySQL credentials could not be removed.');
-    console.error('  Remove the exact private temp directory named above before retrying.');
   }
   console.error('');
   process.exit(1);

@@ -1,0 +1,57 @@
+# ---------------------------------------------------------------------------
+#  Python dependencies for this project.
+#
+#  There is exactly ONE Python entry point here - scripts/make-guide.py, which
+#  generates docs/CV-Collector-Guide.docx. Everything else in this repository is
+#  Node.js, so this file is short and should stay that way.
+#
+#  ---------------------------------------------------------------------------
+#   ALWAYS INSTALL INTO THE PROJECT .venv, NEVER GLOBALLY
+#  ---------------------------------------------------------------------------
+#  Windows PowerShell, from the project root:
+#
+#      python -m venv .venv
+#      .venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+#  Then run the generator with the venv's interpreter explicitly, so it cannot
+#  accidentally pick up the global one:
+#
+#      .venv\Scripts\python.exe scripts\make-guide.py
+#
+#  The explicit `.venv\Scripts\python.exe` form is used rather than activating
+#  the venv, because an un-activated shell is the normal state and a command that
+#  only works after `Activate.ps1` is a command that will eventually be run
+#  against the global interpreter by mistake. That mistake is exactly how this
+#  project ended up with 20 packages in the user's global Python 3.13 and no
+#  record of which ones it actually needed.
+#
+#  .venv/ is gitignored. Recreate it from this file; never commit it.
+# ---------------------------------------------------------------------------
+
+# Writes the .docx guide. scripts/make-guide.py imports docx.Document,
+# docx.enum.table, docx.enum.text, docx.oxml, docx.oxml.ns and docx.shared -
+# all provided by this one distribution. Note the import name is `docx` while
+# the package name is `python-docx`; installing `docx` instead gets an unrelated
+# and long-abandoned package.
+#
+# Pinned rather than floating: this generates a document whose layout is checked
+# by eye, and a minor release that changes default table borders or spacing
+# would silently alter the deliverable.
+python-docx==1.2.0
+
+# Builds ppt/build-presentation.py -> ppt/CV-Collector-Key-Split.pptx, the
+# 4-slide deck describing the two-server key split. Same pinning reasoning as
+# python-docx: the deck's layout is positioned by hand in EMUs, and a minor
+# release that changed default placeholder geometry would silently move things.
+#
+# NOTE this was previously installed into the GLOBAL interpreter. It was removed
+# from there and belongs here instead - see the header.
+python-pptx==1.0.2
+
+# python-docx and python-pptx pull these in themselves. They are listed for the
+# record so that a rebuilt .venv is byte-comparable, and NOT because anything here
+# imports them directly.
+lxml==6.1.1
+typing_extensions==4.16.0
+Pillow==12.3.0
+XlsxWriter==3.2.9

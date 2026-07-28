@@ -57,19 +57,19 @@ function fail(message, hints = []) {
  * one address we know is meant to work, TEST_ALLOWED_EMAIL. The recipient is NOT
  * required to be on the login allowlist - this tests mail delivery, not authorisation
  * - but defaulting to the allowlisted address means the common case needs no argument. */
-const target = (process.argv[2] || process.env.TEST_ALLOWED_EMAIL || '').trim();
+const target = (process.argv[2] || config.test.allowedEmail || '').trim();
 
 console.log(`\n${bold('SMTP delivery test')}`);
 
 if (!config.smtp.configured) {
   fail('SMTP is not configured, so login codes go to the console, not to email.', [
-    'Set SMTP_HOST, SMTP_USER and SMTP_PASSWORD in .env.',
+    'Set SMTP_HOST, SMTP_USER and SMTP_PASSWORD in the encrypted app vault.',
     'See SETUP-EMAIL-LOGIN.md for Gmail / Google Workspace, Mailtrap and SendGrid.',
   ]);
 }
 
 if (!target) {
-  fail('No recipient. Pass one, or set TEST_ALLOWED_EMAIL in .env.', [
+  fail('No recipient. Pass one, or set TEST_ALLOWED_EMAIL in the encrypted app vault.', [
     'npm run mail:test -- you@example.com',
   ]);
 }

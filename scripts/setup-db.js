@@ -4,7 +4,8 @@
  * Runs the .sql files in db/ against your MySQL server.
  *
  *   npm run db:setup        -> creates the database, tables, view and audit log
- *   npm run db:app-user     -> separately creates/switches the restricted account
+ *   npm run db:app-user -- --apply
+ *                           -> explicitly converges the restricted account
  *
  * You could equally paste the SQL into MySQL Workbench. This script exists so
  * that setting up is one repeatable command with clear error messages, which
@@ -56,10 +57,10 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
     console.log(
-      '\nCreate/update the database schema with the account in .env.admin.\n\n' +
+      '\nCreate/update the database schema with the encrypted admin vault.\n\n' +
         '  npm run db:setup\n\n' +
-        'The restricted web account is a separate, verified step:\n' +
-        '  npm run db:app-user\n'
+        'The restricted web account is a separate, explicit step:\n' +
+        '  npm run db:app-user -- --apply\n'
     );
     return;
   }
@@ -105,7 +106,7 @@ async function main() {
     await runSqlFile(connection, '05_audit_log.sql');
 
     console.log('\n=== Setup finished successfully. ===');
-    console.log('Next:  npm run db:app-user\n');
+    console.log('Next:  npm run db:app-user -- --apply\n');
   } catch (err) {
     console.error('\n*** SETUP FAILED ***\n');
 
@@ -116,11 +117,11 @@ async function main() {
       console.error('  - Is the port correct? This machine uses 3307, not 3306.');
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`MySQL refused the admin login for "${admin.user}".`);
-      console.error('  Check DB_ADMIN_USER and DB_ADMIN_PASSWORD in .env.admin.');
+      console.error('  Check DB_ADMIN_USER and DB_ADMIN_PASSWORD in the encrypted admin vault.');
     } else if (err.code === 'ER_DBACCESS_DENIED_ERROR' || err.code === 'ER_SPECIFIC_ACCESS_DENIED_ERROR') {
       console.error(`"${admin.user}" lacks permission for this operation.`);
       console.error('  Creating databases/tables needs CREATE and ALTER privileges.');
-      console.error('  Put a real administrator in .env.admin, never in .env.');
+      console.error('  Keep the administrator only in the separate admin vault.');
     } else {
       console.error(`${err.code || 'Error'}: ${err.message}`);
     }

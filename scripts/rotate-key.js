@@ -22,7 +22,7 @@
  * IMPORTANT PROPERTIES OF THIS FILE
  *
  *   1. `--help` is handled without loading src/config.js. Help therefore works
- *      even if .env is missing or broken.
+ *      even if the app vault is missing or broken.
  *   2. No key is accepted on the command line. Command-line secrets leak into
  *      shell history and can be visible in process listings.
  *   3. No application module, DB driver, or filesystem module is imported. Every

@@ -1,12 +1,12 @@
 /**
  * config.js
  * ---------------------------------------------------------------------------
- * Reads settings from the .env file, validates them, and exports one frozen
- * object that the rest of the app imports.
+ * Reads settings from the password-encrypted runtime vault, validates them, and
+ * exports one frozen object that the rest of the app imports.
  *
  * WHY A FILE JUST FOR THIS?
- *   1. Secrets stay out of the source code, so the code is safe to push to
- *      GitHub. (Remember: .env is in .gitignore.)
+ *   1. Secrets stay out of source code, process.env, command arguments, and
+ *      plaintext files.
  *   2. If a required setting is missing we crash NOW, at startup, with a clear
  *      message - instead of at 2am when a user submits a form and gets a
  *      mysterious "undefined" error.
@@ -16,21 +16,30 @@
 'use strict';
 
 const path = require('node:path');
+const configSource = require('./config-source');
 
-// Load .env into process.env. Must happen before we read process.env below.
-// quiet: true suppresses dotenv's promotional startup banner, which otherwise
-// clutters the top of every command's output.
-require('dotenv').config({ quiet: true });
+/* A few direct unit harnesses set NODE_ENV=test before importing this module so
+ * their logs and uploads cannot touch the real project. This narrow, non-secret
+ * override remains available even when the vault registry is installed.
+ * Ordinary development/production settings always come from the vault. */
+const testHarnessMode = process.env.NODE_ENV === 'test';
+
+function readSetting(key) {
+  if (testHarnessMode && key === 'NODE_ENV') return 'test';
+  if (testHarnessMode && key === 'CV_TEST_PROJECT_ROOT') {
+    return process.env.CV_TEST_PROJECT_ROOT;
+  }
+  return configSource.get(key);
+}
 
 /**
  * Read a required setting. Throws if it is missing or blank.
  */
 function required(key) {
-  const value = process.env[key];
+  const value = readSetting(key);
   if (value === undefined || value.trim() === '') {
     throw new Error(
-      `Missing required setting "${key}". Add it to your .env file. ` +
-        `(Copy .env.example to .env if you have not already.)`
+      `Missing required setting "${key}" in the unlocked application vault.`
     );
   }
   return value.trim();
@@ -40,7 +49,7 @@ function required(key) {
  * Read an optional setting, falling back to a default.
  */
 function optional(key, fallback) {
-  const value = process.env[key];
+  const value = readSetting(key);
   return value === undefined || value.trim() === '' ? fallback : value.trim();
 }
 
@@ -78,12 +87,19 @@ const config = Object.freeze({
 
   projectRoot,
 
+  test: Object.freeze({
+    /* Test runners need the plaintext address because AUTHORIZED_USERS is a
+     * one-way HMAC. It remains encrypted at rest with the rest of the app vault. */
+    allowedEmail: optional('TEST_ALLOWED_EMAIL', ''),
+  }),
+
   /* The only database credentials the long-running web process may load.
    *
    * DB_USER must be the restricted cv_app account described in db/02. Elevated
-   * credentials deliberately do not exist in this config object and do not belong
-   * in .env. CLI tools that genuinely need DDL/DELETE load .env.admin through
-   * scripts/lib/admin-db.js, a module nothing under src/ imports. */
+   * credentials deliberately do not exist in this config object or application
+   * vault. CLI tools that genuinely need DDL/DELETE opt in to the separate
+   * administrator vault through scripts/lib/admin-db.js, a module nothing under
+   * src/ imports. */
   db: Object.freeze({
     host: optional('DB_HOST', '127.0.0.1'),
     port: positiveInt('DB_PORT', 3307),
@@ -109,8 +125,8 @@ const config = Object.freeze({
    * The admin area first used HTTP Basic auth with a shared password, then Google
    * Sign-In. Both are replaced by an emailed six-digit code plus a per-person
    * allowlist. There is no application password left to configure, and no external
-   * identity provider to register with. Any ADMIN_PASSWORD or GOOGLE_* line still
-   * sitting in your .env is dead config and can be deleted. */
+   * identity provider to register with. ADMIN_PASSWORD and GOOGLE_* are dead
+   * settings and should not be added to the application vault. */
 
   /** Shown in the login email's subject and body. */
   appName: optional('APP_NAME', 'CV Collector'),
@@ -162,9 +178,9 @@ const config = Object.freeze({
    *
    * AUTHORIZED_USERS holds HMAC-SHA256 hashes, never email addresses. Reading
    * this file - or the whole repository - tells you nothing about who is allowed
-   * in. Generate an entry with:
+   * in. Add an entry through the authenticated vault update:
    *
-   *     npm run authorize -- someone@example.com
+   *     npm run vault:authorize
    *
    * See crypto.js allowlistHash for why it is an HMAC and not a plain hash. */
   auth: Object.freeze({
@@ -178,9 +194,63 @@ const config = Object.freeze({
     ),
   }),
 
+  /* ===========================================================================
+   *  THE SPLIT KEY STORE
+   * ===========================================================================
+   * When SHARE_A_USER and SHARE_B_USER are set, the master key is NOT in this
+   * configuration and is not on disk anywhere. It is reconstructed before this
+   * process starts, from two independent databases, and handed in through the same
+   * authenticated in-memory channel the vault uses - so it never touches
+   * process.env and never touches a file.
+   *
+   * These entries are CREDENTIALS, not key material. They are what lets the
+   * launcher fetch the two shares. See src/keystore.js for the scheme, and for an
+   * honest statement of what that distinction is and is not worth.
+   *
+   * host and port default to the application's own MySQL server, which is where the
+   * two schemas live until they are moved into separate Docker containers. Moving
+   * them is then only these two values changing - no code, no schema, no re-split.
+   */
+  keystore: Object.freeze({
+    a: Object.freeze({
+      host: optional('SHARE_A_HOST', optional('DB_HOST', '127.0.0.1')),
+      port: positiveInt('SHARE_A_PORT', positiveInt('DB_PORT', 3307)),
+      database: optional('SHARE_A_DATABASE', 'cv_keyshare_a'),
+      user: optional('SHARE_A_USER', ''),
+      password: optional('SHARE_A_PASSWORD', ''),
+    }),
+    b: Object.freeze({
+      host: optional('SHARE_B_HOST', optional('DB_HOST', '127.0.0.1')),
+      port: positiveInt('SHARE_B_PORT', positiveInt('DB_PORT', 3307)),
+      database: optional('SHARE_B_DATABASE', 'cv_keyshare_b'),
+      user: optional('SHARE_B_USER', ''),
+      password: optional('SHARE_B_PASSWORD', ''),
+    }),
+    /* BOTH accounts must be configured for the split store to be in use. Treating
+     * one as sufficient would mean a half-finished setup silently fell back to
+     * whatever ENCRYPTION_KEY happened to still be in .env - which is exactly the
+     * state this feature exists to leave behind. */
+    configured:
+      optional('SHARE_A_USER', '') !== '' && optional('SHARE_B_USER', '') !== '',
+  }),
+
+  /* Host and port only, for scripts/keystore-init.js. It runs BEFORE the accounts
+   * exist, so it cannot read the full settings above - it needs somewhere to create
+   * the schemas, and that is all this provides. */
+  keystoreHints: Object.freeze({
+    SHARE_A: Object.freeze({
+      host: optional('SHARE_A_HOST', optional('DB_HOST', '127.0.0.1')),
+      port: positiveInt('SHARE_A_PORT', positiveInt('DB_PORT', 3307)),
+    }),
+    SHARE_B: Object.freeze({
+      host: optional('SHARE_B_HOST', optional('DB_HOST', '127.0.0.1')),
+      port: positiveInt('SHARE_B_PORT', positiveInt('DB_PORT', 3307)),
+    }),
+  }),
+
   session: Object.freeze({
     ttlSeconds: positiveInt('SESSION_TTL_HOURS', 8) * 3600,
-    /* Bump this number in .env to invalidate every existing session at once.
+    /* Bump this number in the app vault to invalidate every existing session at once.
      * The escape hatch for stateless tokens: you cannot revoke one, but you can
      * revoke all of them, instantly, without a database. */
     epoch: positiveInt('SESSION_EPOCH', 1),
@@ -208,9 +278,40 @@ const config = Object.freeze({
       // Required inside the closure so the error only fires when encryption is
       // actually in use.
       const cryptoModule = require('./crypto');
+
+      /* The key arrives one of two ways, and this file does not care which:
+       *
+       *   * from the two-database split store, reconstructed by the launcher and
+       *     handed in through the in-memory registry; or
+       *   * from an ENCRYPTION_KEY line, when the split store is not in use.
+       *
+       * Either way it is a 64-character hex string by the time it reaches here, so
+       * the key ring is built identically. Keeping this function ignorant of the
+       * source is what made the split store an additive change rather than a
+       * rewrite of everything that touches a key.
+       *
+       * The error message has to cover both, though: "add ENCRYPTION_KEY to .env"
+       * is actively misleading advice when the answer is "start MySQL container B". */
+      let material;
+      try {
+        material = required('ENCRYPTION_KEY');
+      } catch (err) {
+        if (readSetting('SHARE_A_USER') || readSetting('SHARE_B_USER')) {
+          throw new Error(
+            'The master key was not supplied to this process.\n' +
+              '  SHARE_A_* / SHARE_B_* are configured, so the key comes from the two-store\n' +
+              '  split - which means this command was started WITHOUT the launcher that\n' +
+              '  reconstructs it. Run it through npm (npm start, npm run db:show, ...)\n' +
+              '  rather than calling node on the script directly.\n' +
+              '  To check the two stores:  npm run keystore:check'
+          );
+        }
+        throw err;
+      }
+
       return {
         enabled: true,
-        keys: cryptoModule.createKeyRing(required('ENCRYPTION_KEY')),
+        keys: cryptoModule.createKeyRing(material),
       };
     })()
   ),

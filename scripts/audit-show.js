@@ -861,7 +861,7 @@ async function main() {
    * captured that null at load time, so the first MAC computation would throw
    * something about an invalid key type and name no cause. */
   if (!config.encryption.enabled || !config.encryption.keys) {
-    fail('ENCRYPTION_ENABLED is false in .env, so there is no key ring to read with.', [
+    fail('ENCRYPTION_ENABLED is false in the app vault, so there is no key ring to read with.', [
       'The audit log is encrypted and MACed regardless of that setting - the flag',
       'exists only for scripts/migrate-encrypt.js. Set ENCRYPTION_ENABLED=true.',
     ]);
@@ -981,13 +981,13 @@ main()
       console.error('  Is the service running? Check the port - this project uses 3307, not 3306.');
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`  MySQL refused the login for "${config.db.user}". Check DB_USER and`);
-      console.error('  DB_PASSWORD in .env.');
+      console.error('  DB_PASSWORD in the encrypted app vault.');
     } else if (err.code === 'ER_NO_SUCH_TABLE') {
       console.error('  The audit_log table does not exist. Install the audit schema:');
       console.error('    npm run db:setup');
       console.error('  (db/05_audit_log.sql creates audit_log and audit_chain_head.)');
     } else if (/ENCRYPTION_KEY/.test(err.message)) {
-      console.error('  The encryption key is missing or malformed. See .env, and npm run keygen.');
+      console.error('  The encryption key is missing or malformed in the encrypted app vault.');
     } else if (/Decryption failed/.test(err.message)) {
       /* A real trap worth naming: audit.read() decrypts every row it reads and does
        * not swallow a failure, so ONE damaged row stops the whole view rather than

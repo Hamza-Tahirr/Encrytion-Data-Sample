@@ -10,7 +10,8 @@ to an encrypted tamper-evident audit chain, and backups are authenticated
 encrypted `.cvbak` archives.
 
 There is no admin panel and no web endpoint returns decrypted candidate data.
-Decryption is available only through local tools that require the master key.
+Decryption is available only through local tools that prompt to unlock the app
+vault holding the master key.
 
 ## Documentation
 
@@ -25,10 +26,24 @@ Decryption is available only through local tools that require the master key.
 
 ## Security boundaries at a glance
 
-- `.env` contains only the restricted web account credentials and the
-  application settings. The web process never loads elevated MySQL credentials.
-- `.env.admin` contains the administrator credentials used only by local CLI
-  operations that genuinely need schema, restore, reset or test privileges.
+- Runtime application settings and secrets are sealed in the local
+  `.env.vault`; elevated MySQL credentials are sealed separately in
+  `.env.admin.vault`.
+- Both vaults use the same strong password in this confirmed local workflow, but
+  they remain separate files and payload types. The web launcher decrypts only
+  `.env.vault`; it never decrypts or installs the administrator payload.
+- Every configuration-dependent npm command asks for that password locally with
+  terminal echo disabled. The password is not accepted through command-line
+  arguments or environment variables and is never written to a log or Git.
+- Vault creation and replacement also remove inherited Windows ACLs from the
+  new encrypted file and grant full control only to the current account and
+  SYSTEM. Password encryption remains the confidentiality boundary.
+- Plaintext `.env` and `.env.admin` are one-time staging files only. Cutover
+  publishes a hard link to each exact source at a fixed pending-delete path,
+  flushes that directory entry, removes the original name, compares the captured
+  generation again, durably records deletion authorisation, deletes it, verifies
+  both vaults again and removes the migration marker. Interrupted sealing and
+  cutover are resumable.
 - At startup, the server compares `SHOW GRANTS` with an exact allowlist. It
   refuses to listen if the account has a wildcard, role, `GRANT OPTION`, extra
   privilege or missing required privilege.
@@ -57,11 +72,18 @@ to destroy data. See [Honest threat model](#honest-threat-model).
   literal-row fallback is built in when the binary is unavailable
 
 This project defaults to MySQL port `3307`. If your server uses the usual `3306`,
-change `DB_PORT` in `.env`.
+set `DB_PORT` in the one-time `.env` staging file before the initial seal.
+After cutover, do not recreate `.env`. Append-only login authorisation has the
+dedicated `npm run vault:authorize` updater; other configuration changes require
+a future audited reseal workflow.
 
-## Quick start
+## Vault migration and startup
 
-1. Install dependencies and create the two private configuration files:
+The following is the confirmed one-time migration for an installation whose
+restricted `cv_app` account, master key and allowlist are already configured.
+Plaintext configuration exists only during these staging steps.
+
+1. Install dependencies and create the two staging files:
 
    ```powershell
    npm install
@@ -69,62 +91,114 @@ change `DB_PORT` in `.env`.
    Copy-Item .env.admin.example .env.admin
    ```
 
-2. Put the MySQL administrator username and password in `.env.admin`. Do not put
-   them in `.env`.
+2. Complete `.env` with the already restricted `cv_app` credentials and all
+   application settings. Complete `.env.admin` with the MySQL administrator
+   pair. Never mix the administrator pair into the app staging file.
 
-3. Generate a new 256-bit master key:
+3. Preserve the existing `ENCRYPTION_KEY` exactly. Replacing it would make
+   existing encrypted fields, files, audit state and backups unreadable.
+
+   `npm run keygen` is only for a genuinely new installation with no encrypted
+   data or recovery archives. In that case:
 
    ```powershell
    npm run keygen
    ```
 
-   Copy the printed `ENCRYPTION_KEY=...` line into `.env`. Store a second copy of
-   the key separately from both this machine and the backups. Never paste the key
-   into source control, tickets or chat.
+   Copy the printed `ENCRYPTION_KEY=...` line into the staging `.env`. Store an
+   offline recovery copy separately from the vault and backups. Never paste
+   either an existing or new key into source control, tickets or chat.
 
-4. Review the remaining settings in `.env`, especially `DB_HOST`, `DB_PORT`,
-   `DB_NAME` and `UPLOAD_DIR`, then create the schema:
+4. Finalize every setting that must survive cutover, including
+   `AUTHORIZED_USERS`, SMTP, `SESSION_EPOCH`, `DB_HOST`, `DB_PORT`, `DB_NAME` and
+   `UPLOAD_DIR`. Preserve the already-provisioned `AUTHORIZED_USERS` HMACs during
+   this migration. A new installation may seal an empty list, which fails closed
+   and authorises nobody until step 8 adds its first address. The example files
+   are staging templates, not ongoing config files.
+
+5. Seal both staging files. Enter one strong password of at least 16 UTF-8 bytes
+   twice; input is hidden. The same confirmed password seals the separate app
+   and admin vaults:
 
    ```powershell
-   npm run db:setup
+   npm run vault:seal
    ```
 
-5. Create or re-tighten the restricted application account:
+   This creates `.env.vault` and `.env.admin.vault`, reopens both, compares their
+   values with the plaintext sources and leaves a durable migration marker. It
+   does not delete `.env` or `.env.admin` yet. If power is lost after only one
+   vault is published, rerun the same command with the same password. If a
+   staging value must be corrected before cutover, run
+   `npm run vault:seal -- --abort`, edit both staging files, then seal again.
+   The marker binds the exact two verified vault ciphertext generations, the
+   decoded data-master-key commitment and keyed HMACs of both exact staging
+   sources. It contains neither plaintext settings nor an unkeyed password hash.
+
+6. Run the read-only validation while both staging sources still exist:
 
    ```powershell
+   npm run vault:check
    npm run db:app-user
-   npm run db:app-user -- --check
-   ```
-
-   The first command generates a random `cv_app` password, applies the exact
-   grants, keeps the administrator pair in `.env.admin`, and atomically updates
-   `.env`. It never prints either password. The second command is read-only.
-
-6. Generate an allowlist hash:
-
-   ```powershell
-   npm run authorize -- you@example.com
-   ```
-
-   Put the printed `AUTHORIZED_USERS=...` line in `.env`. That setting contains
-   only the HMAC, not the address. The optional `TEST_ALLOWED_EMAIL` convenience
-   is different: it is plaintext, so leave it blank in deployed configuration.
-
-7. Verify the new audit state and start the server:
-
-   ```powershell
    npm run audit:verify
+   ```
+
+   `db:app-user` is always read-only by default: it reads `SHOW GRANTS` and
+   changes nothing. On a genuinely new or misgranted installation, first create
+   the schema with `npm run db:setup`, then explicitly run
+   `npm run db:app-user -- --apply`. Apply mode makes MySQL converge on the
+   `cv_app` password already present in the unlocked app vault, resets all roles
+   and privileges to the exact allowlist, and login-tests it. It never writes or
+   reseals either vault.
+
+   The secure launchers accept only the exact, complete pending-migration state
+   so these checks can run. Keep this window read-only; any incomplete or
+   inconsistent pending state is refused.
+
+7. Complete the cutover:
+
+   ```powershell
+   npm run vault:cutover
+   ```
+
+   The command authenticates both vaults, compares each staging source, atomically
+   hard-links that exact generation to its fixed pending-delete path, flushes the
+   directory entry, removes and flushes the original name, compares the captured
+   bytes again, records `delete-authorized` in the durable marker, and only then
+   deletes and flushes the pending name. It reopens both vaults after both
+   deletions and removes the marker. If interrupted, rerun `vault:cutover`;
+   launchers remain fail-closed and never fall back to plaintext.
+
+8. Verify the final state. For a new installation—or to append another
+   authorised address—run the audited updater, then start:
+
+   ```powershell
+   npm run vault:check
+   npm run vault:authorize
    npm start
    ```
 
-   Open <http://localhost:3000/>. In development, if SMTP is blank, the login
-   code appears in the server console and is also written to the encrypted file
-   `logs/login-codes.enc`.
+   `vault:authorize` works only after cutover and accepts no arguments. It asks
+   with terminal echo disabled for the vault password and email, appends only the
+   derived opaque HMAC, seals and self-checks a candidate app vault, then locks,
+   rechecks the opened generation and publishes by atomic rename. It prints neither input and
+   does not open or modify the administrator vault. Skip it if the migrated
+   allowlist is already complete.
+
+   Each configuration-dependent invocation prompts for the vault password.
+   Ordinary direct launches such as `node src/server.js` fail because they do
+   not install the authenticated in-memory vault configuration. Open
+   <http://localhost:3000/> after startup. With SMTP blank in development, the
+   code appears in the console and in encrypted `logs/login-codes.enc`.
+
+Losing the vault password can make `ENCRYPTION_KEY`, the live data and encrypted
+backups unrecoverable. Store the password offline, separately from the local
+vault files and recovery archives. Never put it in argv, an environment
+variable, a script, a log, Git or chat.
 
 ## Exact database permissions
 
-`npm run db:app-user` removes old privileges and roles before granting this exact
-set to `'cv_app'@'localhost'`:
+`npm run db:app-user` performs a read-only comparison of `SHOW GRANTS` against
+this exact set for `'cv_app'@'localhost'`:
 
 | Scope | Allowed |
 |---|---|
@@ -147,6 +221,14 @@ No `DELETE` means the app cannot remove rows. No `DROP` means it cannot run
 global privilege, role or `GRANT OPTION` is accepted. The server repeats this
 exact check at every startup, so accidentally putting an administrator in
 `DB_USER` makes startup fail instead of silently widening the blast radius.
+
+`npm run db:app-user -- --apply` is the explicit repair/provisioning path. It
+does not invent a new password: it sets MySQL to the `DB_PASSWORD` already sealed
+in the app vault, removes every old privilege and assigned role, grants this
+table-by-table set, verifies it and proves a fresh `cv_app` login. This avoids a
+MySQL/vault password split and is safe to rerun after an interrupted statement.
+Changing to a newly generated database password still requires a future
+coordinated vault-reseal workflow.
 
 ## Login and audit behavior
 
@@ -190,8 +272,17 @@ completed.
 
 ## Encryption design
 
-The master `ENCRYPTION_KEY` is 32 random bytes. HKDF-SHA256 derives eleven
-independent 256-bit subkeys:
+There are two encryption layers with different jobs:
+
+- Local configuration vaults use scrypt (`N=2^17`, `r=8`, `p=1`) to derive a
+  key from the locally entered password, then AES-256-GCM with a fresh 32-byte
+  salt and 12-byte nonce. The rigid versioned envelope authenticates its header,
+  purpose, salt, nonce and ciphertext.
+- The 32-byte `ENCRYPTION_KEY` inside the app vault remains the master key for
+  database fields, uploaded files, audit records and `.cvbak` archives.
+
+The data master key uses HKDF-SHA256 to derive eleven independent 256-bit
+subkeys:
 
 1. field and file encryption;
 2. candidate email blind index;
@@ -229,17 +320,19 @@ npm run decrypt-file -- <stored-filename>
 - `db:show` decrypts candidate data and checks integrity locally.
 - `decrypt-file` verifies and recovers an encrypted CV locally.
 
-These tools load `ENCRYPTION_KEY`. Their output may contain personal data.
+These tools prompt for the vault password, unlock the app vault in memory and
+load its `ENCRYPTION_KEY`. Their output may contain personal data.
 
 For occasional MySQL Workbench inspection:
 
 ```powershell
-npm run keygen -- --show
+npm run key:show
 ```
 
-This prints the field-encryption subkey for the current `.env` key, not a new
-master key. Treat it as a secret. MySQL query logs and `PROCESSLIST` can expose a
-key pasted into SQL, and `AES_DECRYPT()` cannot authenticate the row.
+This prints the field-encryption subkey for the current vault-held master key,
+not a new master key. Treat it as a secret. MySQL query logs and `PROCESSLIST`
+can expose a key pasted into SQL, and `AES_DECRYPT()` cannot authenticate the
+row.
 
 ## Encrypted backup and safe restore
 
@@ -274,6 +367,9 @@ npm run db:restore -- --file backups\name.cvbak
 
 This is the default mode. It authenticates, decrypts, parses and validates the
 manifest, table rows, row/file MACs, audit chain, heads and upload relationships.
+Restore inspection still prompts for the local vault password and unlocks both
+the application and administrator vaults; every `db:restore` mode is deliberately
+an administrator-scoped operation even when it makes no changes.
 
 Apply a restore only after stopping every process/replica that can write this
 database or uploads directory:
@@ -322,34 +418,51 @@ rotator did not cover that complete set, so it was removed.
 
 | Command | Purpose |
 |---|---|
-| `npm start` | Verify DB grants/audit state and run the server |
-| `npm run dev` | Run with Node watch mode |
+| `npm run vault:seal` | Seal or resume `.env` and `.env.admin`; leaves plaintext for validation |
+| `npm run vault:seal -- --abort` | Before cutover, remove partial encrypted migration artifacts so corrected staging files can be resealed |
+| `npm run vault:check` | Authenticate both vaults read-only without printing values |
+| `npm run vault:cutover` | Capture, re-verify and durably delete both staging files; safely resumable |
+| `npm run vault:authorize` | After cutover, securely prompt for and append one login authorisation to the app vault |
+| `npm start` | Prompt, unlock only the app vault, verify DB/audit state and run |
+| `npm run dev` | Prompt and run through the same secure launcher, without auto-restart |
 | `npm run keygen` | Generate a new master key for a new installation |
-| `npm run keygen -- --show` | Print the current field-decryption subkey for MySQL |
+| `npm run key:show` | Prompt, unlock the app vault and print the current field-decryption subkey for MySQL |
 | `npm run key:rotate -- --help` | Explain the disabled rotation safety gate |
-| `npm run authorize -- <email>` | Generate an allowlist HMAC |
-| `npm run authorize -- --check <email>` | Check a specific address |
-| `npm run db:setup` | Create/update schema using `.env.admin` |
-| `npm run db:app-user` | Create/re-tighten `cv_app` and split credentials |
+| `npm run db:setup` | Prompt, unlock both vaults and create/update schema |
+| `npm run db:app-user` | Read-only exact-grant verification |
 | `npm run db:app-user -- --check` | Verify exact app grants without changes |
+| `npm run db:app-user -- --apply` | Explicitly make MySQL match the already-sealed `cv_app` credential and exact grants |
 | `npm run db:backup` | Create an encrypted authenticated `.cvbak` |
-| `npm run db:restore -- --file <archive>` | Validate a backup, read-only |
-| `npm run db:restore -- --file <archive> --apply` | Restore while server is stopped |
+| `npm run db:restore -- --file <archive>` | Unlock both vaults and validate a backup, read-only |
+| `npm run db:restore -- --file <archive> --apply` | Unlock both vaults and restore while server is stopped |
 | `npm run audit:verify` | Verify audit rows/chain/heads and reconcile audited submission references |
 | `npm run audit:show` | Read decrypted audit entries locally |
 | `npm run db:raw` / `npm run db:show` | Compare stored ciphertext with verified plaintext |
 | `npm run decrypt-file -- --list` | List encrypted CVs |
 | `npm run mail:test` | Send a test message through configured SMTP |
 
-Commands such as schema setup, reset and restore load elevated credentials only
-through the CLI-only helper for `.env.admin`. Code under `src/` does not import
-that helper.
+Every command that needs configuration prompts locally with no terminal echo.
+Commands such as schema setup, reset and restore request both vaults; the web
+server requests only the app vault. Decrypted settings stay in a private
+in-memory registry and are not copied into the Node process's `process.env`.
+
+Use the documented npm commands. Direct config-dependent launches with `node`
+fail because the vault launcher has not installed that registry. Password values
+are never valid command arguments. The vault password is never an environment
+setting. One deliberately narrow exception exists for `db:backup`: the database
+password is exposed only as `MYSQL_PWD` in the short-lived `mysqldump` child,
+whose environment is built from a minimal OS/locale allowlist and does not
+inherit unrelated ambient tokens. It is never copied into the parent
+`process.env`, argv, a log or a temporary file.
 
 ## Tests
 
 Recommended checks:
 
 ```powershell
+npm run test:vault
+npm run test:vault-runtime
+npm run test:vault-migration
 npm run test:auth
 npm run test:backup-format
 npm run test:security
@@ -360,6 +473,9 @@ npm run test:backup-roundtrip -- --file backups\name.cvbak
 npm run test:e2e:isolated
 ```
 
+- The vault suites exercise the envelope, password prompt, atomic
+  seal/cutover/update paths, direct-launch refusal and app/admin runtime
+  isolation without using the real vault files.
 - Auth, format, security, rotation and restore parser suites are non-mutating.
 - `test:permissions` probes the live restricted account. Its allowed write
   checks run in a transaction and roll back; forbidden operations must be denied.
@@ -368,11 +484,11 @@ npm run test:e2e:isolated
   the audit chain, then removes only those validated disposable targets.
 - `test:e2e:isolated` copies the project to a temporary directory and creates a
   random disposable local database and least-privilege account before running
-  the HTTP suite plus a 48-request audit-concurrency probe. It excludes the real
-  `.env`, uploads, logs and backups. In the disposable copy it omits the legacy
-  admin-only cascade-delete fixture because that fixture intentionally deletes
-  a row referenced by the audit log; production auth/submission coverage and
-  final audit reconciliation remain enabled.
+  the HTTP suite plus a 48-request audit-concurrency probe. It excludes the
+  project vaults, uploads, logs and backups. In the disposable copy it omits the
+  legacy admin-only cascade-delete fixture because that fixture intentionally
+  deletes a row referenced by the audit log; production auth/submission coverage
+  and final audit reconciliation remain enabled.
 
 The underlying `npm run test:e2e` suite expects an already running server and has
 database cleanup behavior. Prefer the isolated wrapper for routine verification.
@@ -383,6 +499,27 @@ Known legacy plaintext backup artifacts and the former plaintext login-code log
 were removed after an encrypted archive passed a full disposable restore. New
 backup output is `.cvbak`, and the development login-code disk fallback is
 `logs/login-codes.enc`.
+
+The vault cutover captures each one-time plaintext source under a fixed
+pending-delete name, compares the captured generation with its authenticated vault,
+durably authorizes its deletion, and deletes only that captured file. It then
+reopens both vaults before finalizing. Do not recreate plaintext staging files
+after cutover. Use `vault:authorize` only for append-only allowlist additions;
+other configuration changes require a future audited reseal workflow.
+
+Every safety-relevant link, rename and unlink is followed by a flush of the
+project directory before the next marker state can be published. On POSIX this
+uses a read-only directory handle. On Windows Node opens the directory `r+`
+because `FlushFileBuffers` requires write access; the current user's existing
+project-directory permission is sufficient and no administrator privilege is
+requested. If the directory cannot be opened or flushed, the command stops and
+the migration marker remains blocking.
+
+Here “durable” means that the operating system accepted both the file flush and
+the directory-metadata flush in the required order. No application can promise
+power-loss survival if a network filesystem, device firmware or volatile storage
+cache falsely reports a completed flush. Keep a verified off-device recovery
+copy even after a successful local cutover.
 
 Ordinary file deletion is not a promise of secure erasure. SSD wear leveling,
 filesystem snapshots, backups, antivirus quarantine and free-space remnants may
@@ -396,7 +533,8 @@ sanitization appropriate to the device and check every external copy.
 | Stolen DB copy or DB read-only user without key | Candidate fields, filenames, CV bytes and audit details remain unreadable; MACs detect changes | Metadata such as IDs, timestamps, types, sizes and equality relationships remains visible |
 | Stolen `cv_app` DB password | Exact grants allow only the operations the application needs; no delete, truncate or DDL | The attacker can perform the granted reads/inserts and update candidate rows/audit head |
 | MySQL administrator/root without key | Cannot derive plaintext or valid HMACs from database contents alone; external signed head exposes concealed tail deletion | Can delete, truncate, drop or corrupt ciphertext and can destroy the database |
-| Filesystem/application host or key holder | This is the trusted decryption boundary | Can read `.env`, decrypt personal data and backups, and forge cryptographic records; an OS administrator can also delete files |
+| Copied vault files without password | scrypt plus AES-GCM protects configuration at rest; app/admin payload types cannot be swapped | The files remain offline password-guessing targets; password strength matters |
+| Same local user, compromised process, OS administrator or keylogger | Vault files are not plaintext on disk; the web launcher omits the admin payload | Can capture the entered password, read decrypted process memory, unlock both same-password vaults, alter execution or delete files |
 | Mailbox or live development-console observer | No additional protection | Can obtain a valid login code |
 
 Encryption cannot stop deletion: `DELETE`, `TRUNCATE` and disk removal do not
@@ -410,14 +548,22 @@ verified backups and audit-head evidence off-device or to immutable storage, and
 store the key separately. A key beside the archive defeats separation; losing
 the only key makes the archive unrecoverable.
 
+The password vault is an at-rest control, not Windows-login authentication and
+not a boundary against the same logged-in user or an already compromised
+machine. The password and decrypted configuration necessarily exist in process
+memory while a command runs. The implementation does not claim protection
+against keylogging, debugging, code injection or an operating-system
+administrator.
+
 ## Deployment checklist
 
 Before exposing the application beyond localhost:
 
 - terminate HTTPS and set `NODE_ENV=production`;
 - configure SMTP; production refuses the console fallback;
-- keep `.env`, `.env.admin`, backups, logs, uploads and decrypted output out of
-  source control;
+- keep `.env.vault`, `.env.admin.vault`, backups, logs, uploads and decrypted
+  output out of source control; plaintext `.env` staging files must not exist
+  after cutover;
 - move the master key to a managed secret/KMS boundary where practical;
 - restrict host and backup access independently;
 - schedule `npm run audit:verify` and alert on any non-zero exit;
@@ -431,12 +577,19 @@ Before exposing the application beyond localhost:
 
 ```text
 src/crypto.js                 encryption, HMACs, indexes, key derivation
+src/config-source.js          one-time in-memory vault configuration registry
 src/auth.js                   OTP and session decisions
 src/audit.js                  encrypted audit append, heads and verification
 src/db.js                     pool plus startup grant enforcement
 src/mailer.js                 SMTP and encrypted development fallback
 src/routes/submissions.js     transactional candidate/resume/audit writes
-scripts/setup-app-user.js     exact grant provisioning and credential split
+scripts/lib/vault-envelope.js scrypt + AES-GCM configuration envelope
+scripts/lib/secret-prompt.js  local hidden password prompt
+scripts/vault-seal.js         resumable encrypted staging/seal/abort workflow
+scripts/vault-cutover.js      durable resumable plaintext staging-file removal
+scripts/vault-check.js        read-only app/admin vault authentication
+scripts/vault-authorize.js    locked append-only app-vault authorisation update
+scripts/setup-app-user.js     read-only grant check plus explicit converge/apply mode
 scripts/db-backup.js          v2 encrypted backup writer
 scripts/db-restore.js         validated parameterized restore
 scripts/lib/backup-format.js  strict v2 container codec/manifest

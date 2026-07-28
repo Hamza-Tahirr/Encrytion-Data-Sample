@@ -3,7 +3,7 @@
  *
  * The safety property is intentionally simple enough to prove statically:
  * rotate-key.js must not import configuration, a DB driver, or filesystem APIs.
- * The subprocess checks additionally prove that help works without a valid .env,
+ * The subprocess checks additionally prove that help works without a valid vault,
  * every rotation attempt is refused, and a legacy command-line key is never
  * repeated in output.
  */

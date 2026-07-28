@@ -347,7 +347,7 @@ ${bold('Notes')}
   Read-only. Nothing in this script writes to the database or to disk, so it is
   safe to run against production and safe to run on a timer.
 
-  It needs ENCRYPTION_KEY from .env, because every check is a keyed HMAC. That is
+  It needs ENCRYPTION_KEY from the app vault, because every check is a keyed HMAC. That is
   the point: an administrator holding every MySQL privilege can neither pass this
   check on a log they edited, nor run it.
 `);
@@ -495,7 +495,7 @@ function printVerified(result, meta, options) {
     '\n  * None of this could have been FAKED by a database administrator. Every check\n' +
       '    above is a keyed HMAC, not a public hash, so a shortened or edited log cannot\n' +
       '    be recomputed into a consistent state without ENCRYPTION_KEY - which lives in\n' +
-      '    .env and which the database itself does not hold.'
+      '    the app vault and which the database itself does not hold.'
   );
 
   console.log(`\n  ${bold('NOT PROVEN')} - and this half matters just as much:\n`);
@@ -663,7 +663,7 @@ function printProblems(result, meta, options) {
         '  Note in particular that scripts/rotate-key.js re-keys candidates and resumes\n' +
         '  only - it does not rewrite the audit chain. So a key rotation makes every\n' +
         '  historical entry fail these checks permanently, on a log nobody touched.\n' +
-        '  Confirm the ENCRYPTION_KEY in .env is the one this log was written under\n' +
+        '  Confirm the ENCRYPTION_KEY in the app vault is the one this log used\n' +
         '  before escalating.'
     );
   }
@@ -841,7 +841,7 @@ ${bold('WHY THE CHAIN IS KEYED - this is the whole point')}
   simply RECOMPUTE the chain from entry 11 onwards. The arithmetic is public, so
   the repaired log would verify perfectly and the deletion would be invisible.
 
-  HMAC means recomputation requires ENCRYPTION_KEY, which lives in .env and which
+  HMAC means recomputation requires ENCRYPTION_KEY, which lives in the app vault and which
   the database does not hold. An administrator with every privilege MySQL can
   grant, but no key, can destroy this log - and cannot produce one that passes
   verification.
@@ -972,7 +972,7 @@ async function main() {
       console.error(`    - Is the port right? This project uses ${config.db.port}, not 3306.`);
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`  MySQL refused the login for "${config.db.user}".`);
-      console.error('    Check DB_USER and DB_PASSWORD in .env.');
+      console.error('    Check DB_USER and DB_PASSWORD in the encrypted app vault.');
     } else if (err.code === 'ER_NO_SUCH_TABLE') {
       console.error('  The audit tables do not exist in this database.');
       console.error('    Install them with:  npm run db:setup');

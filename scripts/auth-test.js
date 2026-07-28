@@ -126,18 +126,17 @@ const keys = config.encryption.keys;
  * verify. Worth remembering generally: a test that needs a secret is a place where
  * secrets leak.
  */
-const ALLOWED_EMAIL = (process.env.TEST_ALLOWED_EMAIL || '').trim();
+const ALLOWED_EMAIL = (config.test.allowedEmail || '').trim();
 
 /** Domain half of an address, for assertions that must not contain a literal. */
 const domainOf = (address) => String(address).split('@')[1] || '';
 
 if (!ALLOWED_EMAIL || !ALLOWED_EMAIL.includes('@')) {
   console.error(
-    '\nTEST_ALLOWED_EMAIL is not set in .env.\n' +
+    '\nTEST_ALLOWED_EMAIL is not set in the encrypted app vault.\n' +
       'The suite needs to know which address the server treats as authorised.\n' +
       'It cannot work that out on its own - AUTHORIZED_USERS holds a one-way HMAC.\n' +
-      '\n  Set TEST_ALLOWED_EMAIL only for this local test process, or temporarily in .env.\n' +
-      '  Remove it from deployed configuration because it is plaintext.\n'
+      '\n  Store it only when running this local test, then remove it from deployed config.\n'
   );
   process.exit(1);
 }
@@ -1109,16 +1108,31 @@ async function run() {
     if (config.smtp.configured) return;
 
     const { execFileSync } = require('node:child_process');
+    const productionProbe = {
+      protocol: 'cv-config-pipe/v1',
+      app: {
+        NODE_ENV: 'production',
+        DB_USER: 'cv_app',
+        DB_PASSWORD: 'synthetic-production-probe',
+        DB_NAME: 'synthetic_production_probe',
+        ENCRYPTION_KEY: '22'.repeat(32),
+        SMTP_HOST: '',
+      },
+    };
+    const probeSource =
+      `require('./src/config-source').installRuntimeConfig(${JSON.stringify(productionProbe)});` +
+      "require('./src/mailer').assertSafeForEnvironment();" +
+      "console.log('DID NOT THROW');";
     let stderr = '';
     let exitCode = 0;
     try {
       execFileSync(
         process.execPath,
-        ['-e', "require('./src/mailer').assertSafeForEnvironment(); console.log('DID NOT THROW');"],
+        ['-e', probeSource],
         {
           cwd: SOURCE_PROJECT_ROOT,
           encoding: 'utf8',
-          env: { ...process.env, NODE_ENV: 'production', SMTP_HOST: '' },
+          env: { ...process.env, NODE_ENV: '' },
         }
       );
     } catch (err) {

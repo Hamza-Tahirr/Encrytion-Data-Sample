@@ -152,7 +152,7 @@ async function writeToConsoleAndLog(to, code, expiresInMinutes) {
     `    CODE    : ${code}`,
     `    expires : ${expiresInMinutes} minutes`,
     '  ' + '='.repeat(64),
-    '  Configure SMTP_* in .env to send this by email instead.',
+    '  Configure SMTP_* in the encrypted app vault to send this by email instead.',
     '  ' + '='.repeat(64),
     '',
   ].join('\n');
@@ -297,7 +297,7 @@ function assertSafeForEnvironment() {
         '  Anyone who can watch that console can sign in, even though the disk\n' +
         `  fallback (${LOG_FILE}) is encrypted.\n` +
         '  Refusing to start. Configure SMTP_HOST / SMTP_PORT / SMTP_USER /\n' +
-        '  SMTP_PASSWORD in .env, or run with NODE_ENV=development.'
+        '  SMTP_PASSWORD in the encrypted app vault, or run with NODE_ENV=development.'
     );
   }
 }

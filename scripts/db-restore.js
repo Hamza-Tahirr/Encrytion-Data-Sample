@@ -1258,7 +1258,7 @@ async function main() {
     return;
   }
 
-  /* Lazy loads keep --help useful even on a recovery machine whose .env has not
+  /* Lazy loads keep --help useful even on a recovery machine whose vault has not
    * been installed yet. */
   const config = require('../src/config');
   const audit = require('../src/audit');

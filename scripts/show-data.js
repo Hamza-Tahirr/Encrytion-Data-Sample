@@ -260,7 +260,7 @@ main().catch((err) => {
     console.error(`Is MySQL running? Check the port - yours is ${config.db.port}.`);
   }
   if (/ENCRYPTION_KEY/.test(err.message)) {
-    console.error('\nThe encryption key is missing or wrong. See .env');
+    console.error('\nThe encryption key is missing or wrong. Check the encrypted app vault.');
   }
   process.exit(1);
 });

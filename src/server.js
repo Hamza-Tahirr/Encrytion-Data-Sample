@@ -460,7 +460,7 @@ async function start() {
             `  NO ADDRESSES ARE AUTHORISED, so nobody can sign in - including you.\n` +
             `  An empty allowlist fails CLOSED. It never means "allow everyone".\n` +
             `\n` +
-            `  Fix:  npm run authorize -- your@email.com\n` +
+            `  Fix:  npm run vault:authorize\n` +
             `  ${'-'.repeat(66)}`
         );
       } else if (!config.smtp.configured) {
@@ -524,7 +524,7 @@ async function start() {
       console.error(`  2. Is the port right? Yours is 3307, not the usual 3306.`);
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`MySQL rejected the username or password for "${config.db.user}".`);
-      console.error('Check DB_USER and DB_PASSWORD in your .env file.');
+      console.error('Check DB_USER and DB_PASSWORD in the encrypted app vault.');
     } else if (err.code === 'ER_BAD_DB_ERROR') {
       console.error(`The database "${config.db.database}" does not exist yet.`);
       console.error('Create it by running:   npm run db:setup');
@@ -532,7 +532,7 @@ async function start() {
       console.error(`No permission to write to the uploads folder.`);
     } else if (err.code === 'EADDRINUSE') {
       console.error(`Port ${config.port} is already in use.`);
-      console.error('Either stop the other program, or change PORT in .env.');
+      console.error('Either stop the other program, or update PORT through the vault workflow.');
     } else {
       console.error(err.message);
     }

@@ -79,7 +79,7 @@ async function main() {
     } else if (response.status === 200) {
       console.log(`  200  ${label} ${person.file.padEnd(17)} duplicate, skipped`);
     } else if (response.status === 429) {
-      console.log(`  429  ${label} rate limited - raise RATE_LIMIT_MAX in .env`);
+      console.log(`  429  ${label} rate limited - adjust RATE_LIMIT_MAX through a supported vault reseal`);
     } else {
       console.log(`  ${response.status}  ${label} ${JSON.stringify(body.errors || body.error)}`);
     }

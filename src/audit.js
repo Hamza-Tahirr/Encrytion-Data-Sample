@@ -1051,7 +1051,7 @@ async function verifyChain(options = {}) {
     /* THE GENESIS EXEMPTION.
      *
      * db/05_audit_log.sql seeds the head row with an EMPTY head_mac, because SQL
-     * cannot compute one - the key lives in .env, not in the database. So on a
+     * cannot compute one - the key lives in the encrypted app vault, not in the database. So on a
      * brand-new installation the head is (last_seq = 0, genesis hash, mac = '').
      *
      * Without this exemption, `npm run audit:verify` reports tampering on a log

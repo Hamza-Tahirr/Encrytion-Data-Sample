@@ -3,10 +3,11 @@
 --
 --  Do not run this file by hand. Run:
 --
---      npm run db:app-user
+--      npm run db:app-user -- --apply
 --
---  which generates a strong random password, applies everything below, and then
---  reads the privileges back out of MySQL to prove they are what was intended.
+--  which uses the cv_app password already present in the unlocked app vault,
+--  applies everything below, login-tests the account, and reads the privileges
+--  back out of MySQL. Plain `npm run db:app-user` remains read-only.
 --  This file is the reference - it documents WHAT is granted and WHY.
 -- ===========================================================================
 
@@ -15,7 +16,7 @@
 --  THE POINT
 --
 --  Whatever the website's database account can do, anyone who compromises the
---  website can do. Through a bug, through a leaked .env, through a laptop
+--  website can do. Through a bug, through compromised unlocked configuration, through a laptop
 --  somebody else used.
 --
 --  So the question is not "is my code safe" - it is "if my code is not safe,
@@ -96,9 +97,10 @@
 --  This is a meaningful control on a domain-joined machine, where "anywhere"
 --  includes every other host on the corporate network.
 --
---  The password is NOT in this file. npm run db:app-user generates 32 random
---  bytes and sets it. A password committed to a .sql file is a password in your
---  git history forever.
+--  The password is NOT in this file. Explicit --apply reads the existing
+--  DB_PASSWORD only from the unlocked app-vault payload and sets MySQL to that
+--  value without printing it or rewriting either vault. A password committed to
+--  a .sql file is a password in your git history forever.
 -- ---------------------------------------------------------------------------
 -- CREATE USER IF NOT EXISTS 'cv_app'@'localhost' IDENTIFIED BY '<generated>';
 
@@ -167,17 +169,19 @@
 -- ---------------------------------------------------------------------------
 --  SWITCHING THE APPLICATION OVER
 --
+--  The encrypted app-vault payload contains:
 --      DB_USER=cv_app
---      DB_PASSWORD=<the generated password>
+--      DB_PASSWORD=<the provisioned password>
 --
---  In the separate, git-ignored .env.admin file (never loaded by the website):
+--  The separately encrypted admin-vault payload (never loaded by the website):
 --      DB_ADMIN_USER=<your own MySQL account>
 --      DB_ADMIN_PASSWORD=<its password>
 --
 --  The tooling that genuinely needs CREATE, ALTER or DELETE - db:setup,
---  db:migrate-encrypt, db:reset, restore and isolated E2E - loads .env.admin through
---  scripts/lib/admin-db.js. Everything else, including the server itself, uses
---  the restricted account and never loads the admin password.
+--  db:migrate-encrypt, db:reset, restore and isolated E2E - explicitly unlocks
+--  the separate admin-vault scope through scripts/lib/admin-db.js. Everything
+--  else, including the server itself, uses the restricted account and never
+--  receives the admin password.
 --
 --  WHAT THIS STILL DOES NOT DO, stated plainly: it does not constrain your own
 --  MySQL account, and it does not constrain root. Whoever administers the

@@ -16,7 +16,7 @@
  * magic header plus a trailing HMAC that AES_DECRYPT knows nothing about. So this
  * is the tool.
  *
- * It reads the key from .env like everything else, so it only works for someone
+ * It receives the key from the locally unlocked app vault, so it only works for someone
  * who already has the key.
  */
 

@@ -194,7 +194,9 @@ Then run:
   }
 
   if (!config.encryption.enabled) {
-    console.error(`\n${RED}ENCRYPTION_ENABLED is false in .env. Set it to true first.${RESET}\n`);
+    console.error(
+      `\n${RED}ENCRYPTION_ENABLED is false in the app vault. Enable it first.${RESET}\n`
+    );
     process.exit(1);
   }
 

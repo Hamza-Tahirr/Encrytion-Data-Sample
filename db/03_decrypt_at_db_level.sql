@@ -17,7 +17,7 @@
 --  repository; the key does not. Putting it here would be exactly the mistake
 --  that encryption exists to prevent.
 --
---  NOTE: the key you paste is not the ENCRYPTION_KEY from .env. It is the
+--  NOTE: the key you paste is not the ENCRYPTION_KEY held in .env.vault. It is the
 --  field-encryption SUB-KEY derived from it with HKDF. Deliberate: this key can
 --  decrypt field values, but cannot compute blind indexes or forge MACs. Least
 --  authority for the job.

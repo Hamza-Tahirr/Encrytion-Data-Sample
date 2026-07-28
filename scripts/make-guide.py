@@ -566,7 +566,7 @@ table(
     [
         ["1. Security outcome", "The guarantees, trust boundaries and honest limits"],
         ["2. System architecture", "Where data enters, where it is encrypted, and what is absent"],
-        ["3. Database identities", "The `.env` / `.env.admin` split and exact MySQL grants"],
+        ["3. Database identities", "The app/admin password-vault split and exact MySQL grants"],
         ["4. Encryption model", "AES-CBC + HMAC, blind indexes and eleven HKDF sub-keys"],
         ["5. Audit trail", "Encrypted events, keyed chain, external head and fail-closed writes"],
         ["6. Login and access", "Opaque allowlist, one-time codes and encrypted dev fallback"],
@@ -767,28 +767,28 @@ table(
     ["File", "Loaded by", "Contains"],
     [
         [
-            "`.env`",
-            "The web server and ordinary local tools",
-            "`cv_app` credential, master key and runtime settings; optional TEST_ALLOWED_EMAIL is plaintext and test-only",
+            "`.env.vault`",
+            "Secure launcher; web receives app scope only",
+            "`cv_app` credential, master key and runtime settings encrypted at rest",
         ],
         [
-            "`.env.admin`",
-            "Only explicit maintenance/test CLI modules",
-            "MySQL administrator username and password",
+            "`.env.admin.vault`",
+            "Only explicit admin-scoped maintenance/test launchers",
+            "Separately encrypted MySQL administrator username and password",
         ],
         [
-            "`.env.example` / `.env.admin.example`",
-            "Humans only",
-            "Placeholders and instructions; never real secrets",
+            "`.env` / `.env.admin`",
+            "One-time initial staging only",
+            "Plaintext sources deleted by the verified resumable cutover",
         ],
     ],
     widths=[1.55, 2.10, 2.85],
 )
 
-callout("danger", "Never put DB_ADMIN_* in .env", [
-    "The long-running server loads `.env`. It does not expose an administrator "
-    "object and nothing under `src/` imports the admin credential loader. "
-    "Elevated credentials belong only in the git-ignored `.env.admin` file.",
+callout("danger", "The web process never receives the admin vault", [
+    "The secure launcher decrypts only `.env.vault` for the long-running server. "
+    "Administrator commands explicitly unlock both scopes; `DB_ADMIN_*` remains "
+    "typed inside `.env.admin.vault` and is never installed in the web process.",
 ])
 
 h2("The exact `cv_app` allowlist")
@@ -817,15 +817,15 @@ h2("Provision and verify")
 
 code(
     "npm run db:app-user\n"
-    "npm run db:app-user -- --check",
-    caption="The first command creates/re-tightens and switches; the second is read-only",
+    "npm run db:app-user -- --apply",
+    caption="Default is read-only; --apply explicitly converges MySQL on the already-sealed credential",
 )
 
 para(
-    "`db:app-user` rotates a cryptographically random app password without "
-    "printing it, removes every previous privilege and assigned role, applies "
-    "the table-by-table allowlist, verifies `SHOW GRANTS`, writes `.env.admin`, "
-    "and atomically rewrites `.env` to use `cv_app`."
+    "Default `db:app-user` only verifies `SHOW GRANTS`. Explicit `--apply` uses "
+    "the `cv_app` password already inside the unlocked app vault, removes every "
+    "previous privilege and assigned role, applies the table allowlist, verifies "
+    "it and proves a fresh app login. Neither vault is written or resealed."
 )
 
 callout("ok", "Startup enforces the same boundary", [
@@ -838,7 +838,7 @@ h2("The administrator remains an administrator")
 
 para(
     "Nothing in this allowlist constrains a separate MySQL administrator or "
-    "`root`. Maintenance commands can intentionally load `.env.admin`. Keep that "
+    "`root`. Maintenance commands can intentionally unlock `.env.admin.vault`. Keep that "
     "account out of the web process, protect it with the database's own access "
     "controls, and treat every destructive admin action as a backup-and-audit "
     "event."
@@ -889,7 +889,8 @@ callout("note", "CBC is authenticated here", [
 h2("One master key becomes eleven sub-keys")
 
 para(
-    "`.env` contains one randomly generated 256-bit master key. HKDF-SHA256 "
+    "The authenticated app-vault payload contains one randomly generated 256-bit "
+    "master key. It is decrypted only in memory. HKDF-SHA256 "
     "(RFC 5869) derives eleven independent, purpose-labelled 256-bit keys:"
 )
 
@@ -1084,15 +1085,14 @@ para(
 
 callout("note", "TEST_ALLOWED_EMAIL is different", [
     "That optional direct-test/SMTP convenience is a plaintext address, not an "
-    "allowlist hash. Prefer the isolated E2E's synthetic identity and leave "
-    "TEST_ALLOWED_EMAIL blank in deployed configuration.",
+    "allowlist hash, but after cutover it is encrypted inside `.env.vault`. Prefer "
+    "the isolated E2E's synthetic identity and leave TEST_ALLOWED_EMAIL blank in "
+    "deployed configuration.",
 ])
 
 code(
-    "npm run authorize -- person@example.com\n"
-    "npm run authorize -- --check person@example.com\n"
-    "npm run authorize -- --list",
-    caption="The generated hash goes in AUTHORIZED_USERS; do not store the example address",
+    "npm run vault:authorize",
+    caption="The password and address are entered locally with no echo",
 )
 
 h2("One-time-code controls")
@@ -1277,7 +1277,7 @@ h2("Prerequisites")
 bullet("Node.js 18 or later.")
 bullet("MySQL 8 reachable at the configured host/port; this project defaults to port 3307.")
 bullet("`mysqldump` on `PATH` is preferred; backup has a consistent in-Node literal-row fallback.")
-bullet("A writable project directory and a private location for `.env`, `.env.admin`, `uploads/`, `logs/` and `backups/`.")
+bullet("A writable project directory and private locations for the two vaults, temporary staging files, `uploads/`, `logs/` and `backups/`.")
 
 h2("Fresh empty installation")
 
@@ -1296,25 +1296,41 @@ code(
     "Copy-Item .env.admin.example .env.admin"
 )
 
-numbered("Fill only placeholders. Put the MySQL administrator in `.env.admin`; "
-         "keep `DB_USER=cv_app` in `.env`. A temporary app password placeholder is "
-         "acceptable until the provisioning command atomically replaces it.")
+numbered("Fill every required staging value. Put the MySQL administrator only in "
+         "`.env.admin`; keep `DB_USER=cv_app` and choose the intended app password "
+         "in `.env`. Explicit apply mode will make MySQL converge on that value.")
 
 numbered("Generate one new master key, copy it directly into `.env`, and store a recovery copy separately.")
 code("npm run keygen")
 
-numbered("Create/update the schema with the CLI-only administrator.")
-code("npm run db:setup")
+numbered("Seal both staging files. The hidden password is entered twice; a partial "
+         "publication is resumed by rerunning this command.")
+code("npm run vault:seal")
 
-numbered("Create/re-tighten `cv_app`, rotate its password, verify grants and switch `.env`.")
+numbered("Create/update the schema, then explicitly create or re-tighten `cv_app` "
+         "using the password already sealed in the app vault.")
 code(
-    "npm run db:app-user\n"
-    "npm run db:app-user -- --check"
+    "npm run db:setup\n"
+    "npm run db:app-user -- --apply"
 )
 
-numbered("Generate each authorised user's opaque allowlist entry, update `AUTHORIZED_USERS`, and configure SMTP for production.")
+numbered("Authenticate both vaults and run the read-only grant/audit checks.")
 code(
-    "npm run authorize -- person@example.com\n"
+    "npm run vault:check\n"
+    "npm run db:app-user\n"
+    "npm run audit:verify"
+)
+
+numbered("Complete the durable plaintext cutover. If interrupted, rerun the same "
+         "command; it resumes from the marker's per-source state.")
+code(
+    "npm run vault:cutover\n"
+    "npm run vault:check"
+)
+
+numbered("After cutover, append each authorised user's opaque allowlist entry and configure SMTP for production.")
+code(
+    "npm run vault:authorize\n"
     "npm run mail:test"
 )
 
@@ -1326,7 +1342,7 @@ code("npm start")
 h2("Existing hardened installation")
 
 numbered("Do **not** run `npm run keygen`; preserve the current key.", restart=True)
-numbered("Run `npm run db:app-user -- --check` and `npm run audit:verify`.")
+numbered("Run `npm run vault:check`, `npm run db:app-user` and `npm run audit:verify`.")
 numbered("Create a fresh CVBAK v2 archive and complete its disposable round-trip.")
 numbered("Run the isolated E2E suite, then start the normal server.")
 
@@ -1502,7 +1518,7 @@ table(
         [
             "Host/root administrator",
             "Off-device backup/key separation can preserve a recovery source.",
-            "Can read same-host `.env`, process memory and files; can therefore decrypt and forge while key access remains.",
+            "Can capture the vault password or decrypted process memory, replace code and delete files; copied vaults alone remain password-encrypted.",
         ],
         [
             "Web-process compromise",
@@ -1560,9 +1576,13 @@ h2("Configuration and database boundary")
 table(
     ["Command", "Use"],
     [
-        ["`npm run db:setup`", "Create/update schema using `.env.admin`"],
-        ["`npm run db:app-user`", "Create/re-tighten `cv_app`, verify and switch credentials"],
+        ["`npm run vault:seal`", "Seal or resume the one-time plaintext staging migration"],
+        ["`npm run vault:seal -- --abort`", "Before cutover, remove partial encrypted artifacts for a corrected reseal"],
+        ["`npm run vault:cutover`", "Durably capture, compare and delete both staging sources; resumable"],
+        ["`npm run db:setup`", "Create/update schema using the encrypted admin scope"],
+        ["`npm run db:app-user`", "Read-only exact-grant verification"],
         ["`npm run db:app-user -- --check`", "Read-only exact-grant verification"],
+        ["`npm run db:app-user -- --apply`", "Make MySQL match the already-sealed app credential and exact grants"],
         ["`npm run db:check`", "Inspect schema, keys, indexes and encryption columns"],
         ["`npm run db:raw`", "Show stored ciphertext/metadata"],
         ["`npm run db:show`", "Decrypt and integrity-check data locally"],
@@ -1576,8 +1596,7 @@ h2("Authentication and audit")
 table(
     ["Command", "Use"],
     [
-        ["`npm run authorize -- <email>`", "Generate one keyed allowlist hash"],
-        ["`npm run authorize -- --list`", "Count configured allowlist entries without revealing them"],
+        ["`npm run vault:authorize`", "Privately append one keyed allowlist hash"],
         ["`npm run mail:test`", "Check the configured login delivery mode"],
         ["`npm run audit:verify`", "Full read-only audit/heads/submission reconciliation"],
         ["`npm run audit:show`", "Decrypt recent audit entries locally"],
@@ -1636,7 +1655,7 @@ table(
         ["`db/05_audit_log.sql`", "Audit tables, constraints and design rationale"],
         ["`scripts/db-backup.js`", "Stable authenticated CVBAK v2 writer"],
         ["`scripts/db-restore.js`", "Strict parser, prepared restore and staged publication"],
-        ["`scripts/setup-app-user.js`", "Credential split, grant reset and exact verification"],
+        ["`scripts/setup-app-user.js`", "Read-only grant check and explicit vault-aligned convergence"],
         ["`scripts/rotate-key.js`", "Fail-closed key-rotation safety gate"],
     ],
     widths=[2.45, 4.05],
@@ -1644,7 +1663,7 @@ table(
 
 h2("Final handover checklist")
 
-numbered("The web server starts as `cv_app`, and `db:app-user -- --check` passes.", restart=True)
+numbered("Vault cutover is complete, the web server starts as `cv_app`, and `db:app-user` passes.", restart=True)
 numbered("`audit:verify` passes; a non-empty chain has the expected external head.")
 numbered("The preferred regression sequence and isolated E2E pass.")
 numbered("A fresh CVBAK v2 archive passes read-only inspection and disposable round-trip.")

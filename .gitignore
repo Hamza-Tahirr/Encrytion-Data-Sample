@@ -5,23 +5,68 @@
 # ===========================================================================
 
 # --- Secrets ---
-# .env holds the database password AND the master ENCRYPTION_KEY.
-# Committing it would make every encrypted row readable by anyone with the repo,
-# which defeats the entire point of encrypting them.
+# The legacy plaintext files are ignored during the one-time vault migration.
+# The encrypted vaults are also local-only: ciphertext is safer than plaintext,
+# but it is still an offline password-guessing target and contains operational
+# metadata. Never commit either form.
+# DEFAULT-DENY for anything named .env.something, with the three templates
+# explicitly allowed back. The list below used to be an enumeration, and an
+# enumeration is the wrong shape for this: `.env.pre-relocate` - written by
+# scripts/keystore-relocate.js as a rollback copy of the WHOLE .env, including
+# every password in it - matched none of the rules and was fully committable.
+# It was caught by a pre-push scan, which is not a control anyone should rely on.
+#
+# Anything new called .env.<whatever> is now ignored by default and has to be
+# opted IN deliberately. That is the correct direction for a file family whose
+# entire purpose is holding secrets. The negations must stay AFTER the wildcard.
 .env
+.env.*
+!.env.example
+!.env.admin.example
+!.env.docker.example
 .env.local
 .env.*.local
+.env.vault
 # Elevated MySQL credentials are deliberately separate so the web process never
-# loads them. Only .env.admin.example is safe to commit.
+# unlocks them. Only .env.admin.example is safe to commit.
 .env.admin
 .env.admin.local
 .env.admin.*.local
+.env.admin.vault
 .env.admin.*.tmp
 .env.*.tmp
+# Defense in depth for temporary names produced by older vault builds.
+..env*.tmp
+..env*.lock
+.vault-migration-pending
+.vault-legacy-app.pending-delete
+.vault-legacy-admin.pending-delete
+.vault-*.lock
+.vault-*.tmp
+..vault*.tmp
+.env*.update.lock
 *.pem
 *.key
 *.p12
 *.pfx
+
+# --- Docker container secrets ---
+# The two MySQL container root passwords, for the servers holding the two halves
+# of the master key. The `.env` rule at line 12 is pathless but exact - it does
+# NOT match `.env.docker` - so without these lines a `git add -A` commits both.
+#
+# The negation must stay AFTER the wildcard, or the template itself becomes
+# uncommittable. Only .env.docker.example is safe to commit.
+#
+# Do not name any compose-mounted file `*.key`: line 35 already ignores that
+# pattern, which is right for secrets and a silent trap for a file you meant to
+# commit.
+.env.docker
+.env.docker.*
+!.env.docker.example
+docker/.env
+docker/*.env
+docker/secrets/
 
 # --- Uploaded CVs ---
 # Encrypted, but still personal data, and still recoverable by anyone who also
@@ -61,6 +106,21 @@ _*.txt
 *.oldkey
 *.encrypting
 *.rotating
+
+# --- Python ---
+# The project virtualenv. Recreate it from requirements.txt; never commit it -
+# it contains platform-specific compiled wheels (lxml has a native extension)
+# and absolute paths baked into .venv\Scripts\*.exe, so it is not portable even
+# between two machines running the same Windows build.
+#
+# The ONLY Python entry point here is scripts/make-guide.py. Install into the
+# venv, never into the global interpreter:
+#     .venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
 
 # --- Node ---
 node_modules/

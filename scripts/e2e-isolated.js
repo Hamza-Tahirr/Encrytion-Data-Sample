@@ -10,8 +10,8 @@
  *   - fresh encryption/authentication material and a synthetic allowed address.
  *
  * The elevated account is loaded by the original CLI-only admin credential
- * loader. It is passed to the short-lived test runner only; the web server child
- * never receives DB_ADMIN_USER or DB_ADMIN_PASSWORD.
+ * loader. It is passed through a private pipe to the short-lived test runner
+ * only; the web server child never receives DB_ADMIN_USER or DB_ADMIN_PASSWORD.
  *
  * The old cascade-delete fixture is omitted only in the disposable copy. It
  * deliberately deletes a row whose submission.created audit entry must remain,
@@ -30,11 +30,11 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const net = require('node:net');
-const { spawn } = require('node:child_process');
 const mysql = require('mysql2/promise');
-const dotenv = require('dotenv');
 const cryptoModule = require('../src/crypto');
+const { get: getConfigValue } = require('../src/config-source');
 const { loadAdminCredentials } = require('./lib/admin-db');
+const { spawnConfiguredNode } = require('./lib/configured-child');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const ORIGINAL_NODE_MODULES = path.join(PROJECT_ROOT, 'node_modules');
@@ -49,6 +49,19 @@ const TOP_LEVEL_EXCLUSIONS = new Set([
   'node_modules',
   '.env',
   '.env.admin',
+  '.env.vault',
+  '.env.admin.vault',
+  /* The two MySQL container root passwords, for the servers that hold the two
+   * halves of the master key.
+   *
+   * This name has to be listed HERE and cannot be left to TOP_LEVEL_SECRET_PATTERN
+   * below, because that pattern's `\.env(?:$|\.)` branch is anchored with `$` and
+   * therefore matches the exact name ".env" only - ".env.docker" sails straight
+   * past it, exactly as ".env.admin" and ".env.vault" would if they were not named
+   * here. Without this line a crashed or Ctrl-C'd run leaves both root passwords in
+   * %TEMP% under default temporary-directory permissions. */
+  '.env.docker',
+  '.vault-migration-pending',
   'backups',
   'decrypted',
   'logs',
@@ -63,25 +76,10 @@ function nonBlank(value) {
 }
 
 function originalDatabaseSettings() {
-  let fromFile = {};
-  try {
-    fromFile = dotenv.parse(require('node:fs').readFileSync(path.join(PROJECT_ROOT, '.env')));
-  } catch (err) {
-    if (err.code !== 'ENOENT') {
-      throw new Error(`Could not read the original .env database settings: ${err.message}`);
-    }
-  }
-
-  const host = nonBlank(process.env.DB_HOST)
-    ? process.env.DB_HOST.trim()
-    : nonBlank(fromFile.DB_HOST)
-      ? fromFile.DB_HOST.trim()
-      : '127.0.0.1';
-  const rawPort = nonBlank(process.env.DB_PORT)
-    ? process.env.DB_PORT.trim()
-    : nonBlank(fromFile.DB_PORT)
-      ? fromFile.DB_PORT.trim()
-      : '3307';
+  const configuredHost = getConfigValue('DB_HOST');
+  const configuredPort = getConfigValue('DB_PORT');
+  const host = nonBlank(configuredHost) ? configuredHost.trim() : '127.0.0.1';
+  const rawPort = nonBlank(configuredPort) ? configuredPort.trim() : '3307';
   const port = Number(rawPort);
 
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -304,12 +302,14 @@ function outputCollector(limit = CHILD_OUTPUT_LIMIT) {
 }
 
 function spawnCaptured(args, options) {
-  const child = spawn(process.execPath, args, {
+  const child = spawnConfiguredNode(args, {
+    projectRoot: options.cwd,
     cwd: options.cwd,
     env: options.env,
+    app: options.app,
+    admin: options.admin,
     windowsHide: true,
-    shell: false,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
   });
   const stdout = outputCollector();
   const stderr = outputCollector();
@@ -493,7 +493,7 @@ function redact(text, secrets) {
   return result;
 }
 
-function baseChildEnvironment({
+function baseChildConfiguration({
   database,
   appUser,
   appPassword,
@@ -504,13 +504,8 @@ function baseChildEnvironment({
   allowedEmail,
   allowedHash,
 }) {
-  const env = { ...process.env };
-  delete env.DB_ADMIN_USER;
-  delete env.DB_ADMIN_PASSWORD;
-
-  Object.assign(env, {
-    NODE_ENV: 'development',
-    NODE_PATH: ORIGINAL_NODE_MODULES,
+  return {
+    NODE_ENV: 'test',
     PORT: String(port),
     DB_HOST: dbHost,
     DB_PORT: String(dbPort),
@@ -537,8 +532,7 @@ function baseChildEnvironment({
     OTP_REQUEST_WINDOW_MINUTES: '1',
     RATE_LIMIT_MAX: '500',
     RATE_LIMIT_WINDOW_MINUTES: '1',
-  });
-  return env;
+  };
 }
 
 async function preflightDisposableNames(connection, databaseName, userName) {
@@ -777,7 +771,7 @@ async function main() {
     });
 
     const port = await freeLoopbackPort();
-    const serverEnv = baseChildEnvironment({
+    const serverConfig = baseChildConfiguration({
       database: databaseName,
       appUser,
       appPassword,
@@ -788,14 +782,21 @@ async function main() {
       allowedEmail,
       allowedHash,
     });
-    const testEnv = {
-      ...serverEnv,
+    const testAdmin = {
       DB_ADMIN_USER: admin.user,
       DB_ADMIN_PASSWORD: admin.password,
     };
+    const childEnv = {
+      ...process.env,
+      NODE_PATH: ORIGINAL_NODE_MODULES,
+    };
 
     console.log('[isolated-e2e] Starting the disposable least-privilege server...');
-    serverRecord = spawnCaptured(['src/server.js'], { cwd: tempRoot, env: serverEnv });
+    serverRecord = spawnCaptured(['src/server.js'], {
+      cwd: tempRoot,
+      env: childEnv,
+      app: serverConfig,
+    });
     await waitForHealthyServer(serverRecord, port);
 
     /* This burst is intentionally before the original suite. The /admin route
@@ -810,7 +811,12 @@ async function main() {
     });
 
     console.log('[isolated-e2e] Server is healthy; running the existing E2E suite...\n');
-    testRecord = spawnCaptured(['scripts/e2e-test.js'], { cwd: tempRoot, env: testEnv });
+    testRecord = spawnCaptured(['scripts/e2e-test.js'], {
+      cwd: tempRoot,
+      env: childEnv,
+      app: serverConfig,
+      admin: testAdmin,
+    });
     let testResult = await waitWithTimeout(testRecord.exit, TEST_TIMEOUT_MS);
     if (!testResult) {
       await stopChild(testRecord);

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Create (or re-tighten) the restricted MySQL account used by the web server.
+ * Verify or repair the restricted MySQL account used by the web server.
  *
  *   npm run db:app-user
  *   npm run db:app-user -- --check
- *   npm run db:app-user -- --no-write-env
+ *   npm run db:app-user -- --apply
  *   npm run db:app-user -- --help
  *
  * Elevated credentials are loaded only by scripts/lib/admin-db.js. They never
@@ -13,24 +13,15 @@
 
 'use strict';
 
-const crypto = require('node:crypto');
-const fs = require('node:fs/promises');
-const path = require('node:path');
 const mysql = require('mysql2/promise');
 
-const {
-  loadAdminCredentials,
-  quoteEnvValue,
-  atomicWritePrivateFile,
-  writeAdminEnvFile,
-} = require('./lib/admin-db');
+const { loadAdminCredentials } = require('./lib/admin-db');
 
 const tty = process.stdout.isTTY;
 const bold = (s) => (tty ? `\x1b[1m${s}\x1b[0m` : s);
 const green = (s) => (tty ? `\x1b[32m${s}\x1b[0m` : s);
 const red = (s) => (tty ? `\x1b[31m${s}\x1b[0m` : s);
 const yellow = (s) => (tty ? `\x1b[33m${s}\x1b[0m` : s);
-const dim = (s) => (tty ? `\x1b[2m${s}\x1b[0m` : s);
 
 const APP_USER = 'cv_app';
 const APP_HOST = 'localhost';
@@ -64,60 +55,51 @@ const GRANTS = Object.freeze([
 ]);
 
 const HELP = `
-${bold('Create and switch to the restricted cv_app MySQL account')}
+${bold('Verify or repair the restricted cv_app MySQL account')}
 
   npm run db:app-user
-      Create/re-tighten cv_app, generate a new random password, verify its exact
-      grants, move the administrator credentials to .env.admin, and atomically
-      update .env so the web server uses cv_app. The password is never printed.
+      Read SHOW GRANTS and verify only. No CREATE, ALTER, REVOKE, GRANT, password
+      rotation or vault write occurs.
 
   npm run db:app-user -- --check
-      Read SHOW GRANTS and verify only. No CREATE, ALTER, REVOKE, GRANT, password
-      rotation or file write occurs.
+      Same read-only verification, retained as an explicit compatibility alias.
 
-  npm run db:app-user -- --no-write-env
-      Change/verify MySQL but do not write .env or .env.admin. Supply the app
-      password in the current process as CV_APP_PASSWORD. If .env already uses
-      cv_app, its existing DB_PASSWORD may be reused. The password is not printed.
+  npm run db:app-user -- --apply
+      Explicitly create/re-tighten cv_app using the DB_USER/DB_PASSWORD already
+      present in the unlocked app vault. It resets every privilege and role,
+      grants the exact table allowlist, verifies SHOW GRANTS, and proves a fresh
+      cv_app login works. It never changes or reseals either vault.
 
   npm run db:app-user -- --help
       Print this text. No configuration, files or database are read.
 
-Admin credentials normally live in the git-ignored .env.admin file:
-  DB_ADMIN_USER=<administrator>
-  DB_ADMIN_PASSWORD=<administrator password>
-
-For the one-time migration from the old layout, this command alone may bootstrap
-from DB_USER / DB_PASSWORD in .env, then moves that pair to .env.admin after the
-grant change succeeds.
+The default remains deliberately read-only. --apply does not generate or rotate
+the vault password: it makes MySQL converge on the password already sealed in the
+app vault, so a partial run cannot make the vault point at an unknown password.
+The operation is rerunnable if MySQL stops between statements.
 `;
 
 function parseArgs(argv) {
-  const options = { help: false, check: false, writeEnv: true };
+  const options = { help: false, apply: false };
 
   for (const arg of argv) {
     if (arg === '--help' || arg === '-h') options.help = true;
-    else if (arg === '--check') options.check = true;
-    else if (arg === '--no-write-env') options.writeEnv = false;
+    else if (arg === '--check') {
+      if (options.apply) throw new Error('--check and --apply cannot be used together.');
+    } else if (arg === '--apply') {
+      if (argv.includes('--check')) {
+        throw new Error('--check and --apply cannot be used together.');
+      }
+      options.apply = true;
+    }
     else {
       throw new Error(
-        `Unknown option "${arg}". Valid options are --help, --check and --no-write-env.`
+        `Unknown option "${arg}". Valid options are --help, --check and --apply.`
       );
     }
   }
 
   return options;
-}
-
-function generatePassword() {
-  /* The random body carries 256 bits of entropy. The short prefix guarantees
-   * compatibility with MySQL installations enforcing mixed-case/digit/symbol
-   * password classes instead of relying on probability to include each class. */
-  return `Aa1!${crypto.randomBytes(32).toString('base64url')}`;
-}
-
-function quoteIdentifier(value) {
-  return `\`${String(value).replace(/`/g, '``')}\``;
 }
 
 function normaliseScope(raw) {
@@ -130,6 +112,10 @@ function splitPrivileges(raw) {
 
 function grantLines(rows) {
   return rows.map((row) => String(Object.values(row)[0]));
+}
+
+function quoteIdentifier(value) {
+  return `\`${String(value).replace(/`/g, '``')}\``;
 }
 
 /**
@@ -255,78 +241,6 @@ async function revokeRoles(connection, account) {
   }
 }
 
-function appPasswordFor(options, config) {
-  if (options.writeEnv) return generatePassword();
-
-  if (typeof process.env.CV_APP_PASSWORD === 'string' && process.env.CV_APP_PASSWORD !== '') {
-    return process.env.CV_APP_PASSWORD;
-  }
-  if (config.db.user === APP_USER && config.db.password) {
-    return config.db.password;
-  }
-
-  throw new Error(
-    '--no-write-env needs CV_APP_PASSWORD in the current process environment. ' +
-      'It is consumed without being printed.'
-  );
-}
-
-/**
- * Prepare the new .env text without writing it. This runs before MySQL changes so
- * a malformed/missing .env cannot be discovered only after the password rotated.
- */
-async function migratedAppEnv(projectRoot, appPassword) {
-  const envPath = path.join(projectRoot, '.env');
-  let original;
-  try {
-    original = await fs.readFile(envPath, 'utf8');
-  } catch (err) {
-    if (err.code === 'ENOENT') {
-      throw new Error(
-        'Cannot switch the web credentials because .env does not exist. ' +
-          'Copy .env.example to .env first, or use --no-write-env.'
-      );
-    }
-    throw err;
-  }
-
-  const replacements = new Map([
-    ['DB_USER', quoteEnvValue(APP_USER)],
-    ['DB_PASSWORD', quoteEnvValue(appPassword)],
-  ]);
-  const remove = new Set(['DB_ADMIN_USER', 'DB_ADMIN_PASSWORD', 'CV_APP_PASSWORD']);
-  const written = new Set();
-  const output = [];
-
-  for (const line of original.split(/\r?\n/)) {
-    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
-    if (!match) {
-      output.push(line);
-      continue;
-    }
-
-    const key = match[1];
-    if (remove.has(key)) continue;
-    if (!replacements.has(key)) {
-      output.push(line);
-      continue;
-    }
-    if (!written.has(key)) {
-      output.push(`${key}=${replacements.get(key)}`);
-      written.add(key);
-    }
-    /* Duplicate definitions are dropped. Leaving one later in the file would
-     * silently override the restricted credentials we just wrote. */
-  }
-
-  for (const [key, value] of replacements) {
-    if (!written.has(key)) output.push(`${key}=${value}`);
-  }
-
-  while (output.length > 0 && output[output.length - 1] === '') output.pop();
-  return { envPath, contents: output.join('\n') + '\n' };
-}
-
 function printExpected(expected) {
   for (const [scope, privileges] of expected) {
     console.log(`     ${scope.padEnd(48)} ${green([...privileges].join(', '))}`);
@@ -340,37 +254,34 @@ async function main() {
     return;
   }
 
-  /* Lazy by design: --help above neither reads .env nor derives encryption keys. */
+  /* Lazy by design: --help above neither opens a vault nor derives encryption keys. */
   const config = require('../src/config');
-  const bootstrap =
-    config.db.user === APP_USER
-      ? null
-      : { user: config.db.user, password: config.db.password };
   const admin = loadAdminCredentials({
-    purpose: options.check ? 'Checking the restricted account' : 'Creating the restricted account',
-    allowBootstrapFallback: true,
-    bootstrapFallback: bootstrap,
+    purpose: options.apply
+      ? 'Repairing the restricted account'
+      : 'Checking the restricted account',
   });
 
-  console.log(`\n${bold(options.check ? 'Check restricted MySQL grants' : 'Create restricted MySQL account')}`);
+  if (config.db.user !== APP_USER) {
+    throw new Error(
+      `The app vault must contain DB_USER=${APP_USER}; refusing to manage a different account.`
+    );
+  }
+
+  console.log(`\n${bold(options.apply ? 'Repair restricted MySQL grants' : 'Check restricted MySQL grants')}`);
   console.log(`  server   : ${config.db.host}:${config.db.port}/${config.db.database}`);
   console.log(`  admin    : ${admin.user} (${admin.source})`);
   console.log(`  app      : ${APP_USER}@${APP_HOST}\n`);
 
-  const appPassword = options.check ? null : appPasswordFor(options, config);
-  if (!options.check && options.writeEnv) {
-    /* Preflight both admin values before changing MySQL. A newline-bearing
-     * password cannot be represented in our one-line env format, and discovering
-     * that only after rotating cv_app would be an avoidable partial migration. */
-    quoteEnvValue(admin.user);
-    quoteEnvValue(admin.password);
+  if (options.apply) {
+    console.log(
+      `  ${yellow('APPLY requested:')} MySQL will be made to match the already-unlocked app vault.`
+    );
+    console.log('  Neither vault will be written or resealed.\n');
   }
-  const preparedEnv =
-    !options.check && options.writeEnv
-      ? await migratedAppEnv(config.projectRoot, appPassword)
-      : null;
 
   let connection;
+  let appConnection;
   try {
     connection = await mysql.createConnection({
       host: config.db.host,
@@ -383,13 +294,13 @@ async function main() {
 
     const account = `${connection.escape(APP_USER)}@${connection.escape(APP_HOST)}`;
 
-    if (!options.check) {
-      console.log(`  ${bold('1.')} create the account if absent and rotate its random password`);
+    if (options.apply) {
+      console.log(`  ${bold('1.')} create the account if absent and set its existing vault password`);
       await connection.query(
-        `CREATE USER IF NOT EXISTS ${account} IDENTIFIED BY ${connection.escape(appPassword)}`
+        `CREATE USER IF NOT EXISTS ${account} IDENTIFIED BY ${connection.escape(config.db.password)}`
       );
       await connection.query(
-        `ALTER USER ${account} IDENTIFIED BY ${connection.escape(appPassword)}`
+        `ALTER USER ${account} IDENTIFIED BY ${connection.escape(config.db.password)}`
       );
 
       console.log(`  ${bold('2.')} remove every old privilege and assigned role`);
@@ -407,14 +318,10 @@ async function main() {
           `GRANT ${grant.privileges.join(', ')} ON ` +
             `${quoteIdentifier(config.db.database)}.${quoteIdentifier(grant.table)} TO ${account}`
         );
-        console.log(
-          `     ${grant.table.padEnd(26)} ${green(grant.privileges.join(', ').padEnd(22))} ` +
-            `${dim(grant.why)}`
-        );
       }
     }
 
-    console.log(`\n  ${bold(options.check ? 'Verification' : '4. exact verification')}`);
+    console.log(`\n  ${bold(options.apply ? '4. exact verification' : 'Verification')}`);
     const rows = await showGrants(connection, account);
     const verification = verifyExactGrants(rows, config.db.database);
 
@@ -428,14 +335,47 @@ async function main() {
     printExpected(verification.expected);
     console.log(`\n     ${green('VERIFIED')} - no wildcard, extra scope, extra privilege or role.`);
 
-    if (options.check) {
+    if (options.apply) {
+      try {
+        appConnection = await mysql.createConnection({
+          host: config.db.host,
+          port: config.db.port,
+          user: config.db.user,
+          password: config.db.password,
+          database: config.db.database,
+          connectTimeout: 10_000,
+        });
+      } catch (error) {
+        if (error.code === 'ER_ACCESS_DENIED_ERROR') {
+          throw new Error(
+            'MySQL did not accept the cv_app credential already held in the app vault.'
+          );
+        }
+        throw error;
+      }
+      const [identityRows] = await appConnection.query('SELECT CURRENT_USER() AS account');
+      if (
+        !Array.isArray(identityRows) ||
+        identityRows.length !== 1 ||
+        String(identityRows[0].account).toLowerCase() !== `${APP_USER}@${APP_HOST}`
+      ) {
+        throw new Error('The fresh application login did not resolve to cv_app@localhost.');
+      }
+      const appRows = await showGrants(appConnection, 'CURRENT_USER()');
+      const appVerification = verifyExactGrants(appRows, config.db.database);
+      if (!appVerification.ok) {
+        throw new Error('The fresh application login did not receive the verified exact grants.');
+      }
+      console.log(
+        `\n  ${green('APPLIED and login-tested.')} MySQL now matches the existing app vault.\n`
+      );
+    } else {
       console.log(`\n  ${green('Read-only check complete.')} Nothing was changed.\n`);
-      return;
     }
   } catch (err) {
     if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       throw new Error(
-        `MySQL refused the administrator "${admin.user}". Check .env.admin.`
+        `MySQL refused the administrator "${admin.user}". Check the encrypted admin vault.`
       );
     }
     if (err.code === 'ECONNREFUSED') {
@@ -443,26 +383,10 @@ async function main() {
     }
     throw err;
   } finally {
+    if (appConnection) await appConnection.end().catch(() => {});
     if (connection) await connection.end().catch(() => {});
   }
 
-  if (options.writeEnv) {
-    /* Write the admin file first. If the second atomic rename fails, .env still
-     * contains the old working administrator login rather than locking the user
-     * out while the only surviving admin credential was lost. */
-    await writeAdminEnvFile(admin);
-    await atomicWritePrivateFile(preparedEnv.envPath, preparedEnv.contents);
-
-    console.log(`\n  ${bold('5. credentials moved without printing either password')}`);
-    console.log(`     ${green('written')}  .env.admin  (CLI administrator only)`);
-    console.log(`     ${green('written')}  .env        (web server now uses cv_app)`);
-    console.log(`\n  Restart the server, then run:  npm run db:app-user -- --check\n`);
-  } else {
-    console.log(
-      `\n  ${yellow('Environment files were not changed (--no-write-env).')}\n` +
-        '  The supplied CV_APP_PASSWORD was consumed but was not printed.\n'
-    );
-  }
 }
 
 main().catch((err) => {

@@ -28,10 +28,12 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const mysql = require('mysql2/promise');
 const config = require('../src/config');
+const { getAll: getAllConfigValues } = require('../src/config-source');
 const cryptoModule = require('../src/crypto');
 const authModule = require('../src/auth');
 const mailer = require('../src/mailer');
 const { loadAdminCredentials } = require('./lib/admin-db');
+const { execConfiguredNode } = require('./lib/configured-child');
 
 const BASE_URL = `http://localhost:${config.port}`;
 const FIXTURES = path.join(config.projectRoot, 'test-fixtures');
@@ -141,19 +143,19 @@ async function submit({ firstName, lastName, email: emailValue, fixture, filenam
 /**
  * The email the server is configured to authorise.
  *
- * Note the test does not read this from config - it CANNOT, because .env stores
+ * Note the test does not read this from config - it CANNOT, because the app vault stores
  * only an HMAC of it. That is the feature working as intended: even the test
  * suite has no way to recover the address from the configuration. It is written
  * here because the test needs to know what to sign a session for.
  */
-const ALLOWED_EMAIL = process.env.TEST_ALLOWED_EMAIL || '';
+const ALLOWED_EMAIL = config.test.allowedEmail || '';
 
 if (!ALLOWED_EMAIL || !ALLOWED_EMAIL.includes('@')) {
   console.error(
-    '\nTEST_ALLOWED_EMAIL is not set in .env.\n' +
+    '\nTEST_ALLOWED_EMAIL is not set in the encrypted app vault.\n' +
       'The suite needs it to mint a session for an authorised account, and it\n' +
       'cannot derive it - AUTHORIZED_USERS holds a one-way HMAC.\n' +
-      '\n  Add to .env:  TEST_ALLOWED_EMAIL=the.address@you.authorised\n'
+      '\n  Add it to the test vault configuration before running this live suite.\n'
   );
   process.exit(1);
 }
@@ -165,7 +167,7 @@ if (!ALLOWED_EMAIL || !ALLOWED_EMAIL.includes('@')) {
  * requires a login session, and there is no password to send.
  *
  * So the test signs its own session token with the same key the server verifies
- * with. This is legitimate rather than a backdoor: the test process has .env, so
+ * with. This is legitimate rather than a backdoor: the test process has the unlocked app scope, so
  * it has the key, so it can do anything the server can. It is exercising the real
  * verification path with a real token, not bypassing it - and it means the tests
  * need neither a browser nor a real email inbox.
@@ -194,7 +196,7 @@ function sessionCookie(email = ALLOWED_EMAIL, overrides = {}) {
 async function connectDb() {
   /* The server under test still connects as restricted cv_app. This separate
    * test-runner connection needs DELETE for scoped cleanup and ALTER/inspection
-   * privileges for destructive constraint tests, so it comes from .env.admin and
+   * privileges for destructive constraint tests, so it comes from the admin vault and
    * never from the web config. */
   const admin = loadAdminCredentials({ purpose: 'The end-to-end test runner' });
   db = await mysql.createConnection({
@@ -1214,7 +1216,7 @@ async function run() {
   });
 
   await test('A session from a DIFFERENT epoch is rejected', async () => {
-    /* Bumping SESSION_EPOCH in .env is the mass-revocation switch: every existing
+    /* Bumping SESSION_EPOCH in the app-vault payload is the mass-revocation switch: every existing
      * session dies at once, with no session store to clear. */
     const res = await submit({
       firstName: 'Old',
@@ -1826,12 +1828,20 @@ async function run() {
     const corrupted = Buffer.from(original);
     corrupted[0] = corrupted[0] ^ 0xff;
 
-    const { execFileSync } = require('node:child_process');
-    const runShowData = () =>
-      execFileSync(process.execPath, ['scripts/show-data.js'], {
+    const dependencyNodeModules = path.dirname(
+      path.dirname(require.resolve('mysql2/package.json'))
+    );
+    const runShowData = async () => {
+      const result = await execConfiguredNode(['scripts/show-data.js'], {
+        projectRoot: config.projectRoot,
         cwd: config.projectRoot,
-        encoding: 'utf8',
+        app: getAllConfigValues('app'),
+        env: { ...process.env, NODE_PATH: dependencyNodeModules },
+        timeout: 60_000,
+        maxBuffer: 4 * 1024 * 1024,
       });
+      return result.stdout;
+    };
 
     // try/finally again: a failed assertion must not leave the row corrupted.
     try {
@@ -1839,7 +1849,11 @@ async function run() {
         corrupted,
         victimId,
       ]);
-      assertContains(runShowData(), 'FAILED', 'db:show marks the row as an integrity failure');
+      assertContains(
+        await runShowData(),
+        'FAILED',
+        'db:show marks the row as an integrity failure'
+      );
     } finally {
       await db.execute('UPDATE candidates SET last_name_ct = ? WHERE id = ?', [
         original,
@@ -1847,7 +1861,10 @@ async function run() {
       ]);
     }
 
-    assertTrue(!runShowData().includes('FAILED'), 'and reports OK again once restored');
+    assertTrue(
+      !(await runShowData()).includes('FAILED'),
+      'and reports OK again once restored'
+    );
   });
 
   await test('The file on disk has NO recognisable PDF/DOCX signature left', async () => {

@@ -1,0 +1,598 @@
+# ===========================================================================
+#  THE TWO KEY-SHARE STORES, AS CONTAINERS
+#
+#  The AES-256 master key is not stored anywhere. It is split in two, each half
+#  sealed under a wrapping key that is ALSO split and crossed between the two
+#  stores, so each store holds a ciphertext together with the WRONG half of the
+#  key that would open it. See src/keystore.js for the scheme and its proof, and
+#  db/10_keyshare_a.sql for why each share gets a whole schema of its own.
+#
+#  This file is the last step of that design rather than a new idea in it. The
+#  two schemas were built from the start to be shaped like separate servers -
+#  one table, one confined account, no dependency on anything else on the host -
+#  precisely so that moving them here would be a configuration change and not a
+#  rewrite. On the application side the whole move is four lines of .env:
+#
+#      SHARE_A_HOST=127.0.0.1     SHARE_B_HOST=127.0.0.1
+#      SHARE_A_PORT=3308          SHARE_B_PORT=3309
+#
+#  Nothing in src/ changes. Nothing in db/ changes.
+#
+#  ---------------------------------------------------------------------------
+#   EVERY COMMAND HERE NEEDS --env-file. THERE IS NO SHORTHAND.
+#  ---------------------------------------------------------------------------
+#  This file reads the two root passwords by interpolation, and Compose
+#  interpolates from ./.env by default - which in this project is the
+#  APPLICATION's configuration and does not contain these names. So a bare
+#  `docker compose ps` does not merely miss a variable, it stops with
+#
+#      error while interpolating services.keyshare-a.environment.
+#      MYSQL_ROOT_PASSWORD: required variable KEYSHARE_A_ROOT_PASSWORD is
+#      missing a value
+#
+#  That is the `${NAME:?...}` guard working as intended: failing closed rather
+#  than booting MySQL with a blank root password. The cost is that --env-file is
+#  needed on EVERY subcommand, including the read-only ones:
+#
+#      docker compose --env-file .env.docker up --wait --wait-timeout 180
+#      docker compose --env-file .env.docker ps
+#      docker compose --env-file .env.docker logs -f keyshare-a
+#      docker compose --env-file .env.docker down          <- keeps the data
+#
+#  NOTE that src/keystore.js:367 prints a bare `docker compose ps` as its hint
+#  when a store is unreachable. Followed literally, that hint leads into the
+#  interpolation error above rather than to the answer. Add --env-file .env.docker.
+#
+#  Verify the key at any time with:   npm run keystore:check
+#  That one needs no Docker at all - it reads whatever endpoints .env names.
+# ===========================================================================
+
+
+# ---------------------------------------------------------------------------
+#  READ THIS BEFORE THE FIRST `up`
+#
+#  1. A FRESH CONTAINER HAS NO SHARE ROW IN IT, SO THIS ALONE DOES NOT MOVE
+#     THE KEY.
+#
+#     The mounted .sql files create the schema and the EMPTY `key_share` table.
+#     They do not create the confined MySQL account and they do not write the
+#     share. scripts/keystore-init.js does that, and it refuses to run in this
+#     project's current state because .env no longer has an ENCRYPTION_KEY line
+#     to split - there is nothing left to split, the key already lives in the
+#     two stores on the native MySQL at 127.0.0.1:3307.
+#
+#     So repointing SHARE_A_PORT/SHARE_B_PORT at 3308/3309 the moment these
+#     containers come up does NOT relocate anything. It points the application
+#     at two empty tables, and `npm start` aborts in the launcher with
+#     "Key-share store A is unreachable". The application never opens its port.
+#     That is correct fail-closed behaviour and it is NOT data loss - the real
+#     shares are untouched on 3307.
+#
+#     Moving the existing shares in is a deliberate, ordered job per store, and
+#     there is NO script in this repository that does it yet:
+#
+#       a. copy the single row - label, format_version, master_share_ct,
+#          master_share_iv, master_share_tag, kek_share, key_check - as BYTES,
+#          not as text. A text round trip through a utf8mb4 client is exactly
+#          the mistake db/10_keyshare_a.sql:63 warns about, and it destroys the
+#          key rather than merely corrupting a name.
+#
+#       b. create the confined account IN THE CONTAINER with the same password
+#          .env already holds, and grant it SELECT on that one table:
+#
+#              CREATE USER 'cv_share_a'@'%' IDENTIFIED BY '<from .env>';
+#              GRANT SELECT ON `cv_keyshare_a`.`key_share` TO 'cv_share_a'@'%';
+#
+#          @'%', NOT @'localhost'. db/02_least_privilege_user.sql uses
+#          'cv_app'@'localhost' throughout, so that is the pattern a reader
+#          copies - and it does not work here. The host application arrives
+#          through the published port and is SNATed, so the server sees the
+#          bridge gateway, not localhost, and an @'localhost' account is
+#          refused with "Access denied for user 'cv_share_a'@'172.x.x.1'".
+#          scripts/keystore-init.js:215 already gets this right.
+#
+#       c. run `npm run keystore:check` and READ THE host:port LINE IT PRINTS.
+#          It echoes the endpoints actually in use, which is the only cheap way
+#          to be sure you tested the containers and not 3307 again.
+#
+#     Do not delete anything on 3307 until keystore:check passes against 3308
+#     and 3309 AND the application starts. Until then the native server holds
+#     the only working pair.
+#
+#  2. `docker compose down -v` PERMANENTLY DESTROYS THE KEY.
+#
+#     -v removes the two named volumes below. They are not a cache and they are
+#     not replaceable from a backup: .cvbak archives are sealed with a sub-key
+#     derived from the master key and contain only the four application tables
+#     (scripts/lib/backup-format.js:19), so no backup in this project contains
+#     these two rows, or can be opened without them. Losing either volume loses
+#     every encrypted CV, every audit record and every login allowlist entry,
+#     with no degraded mode. That is by design (db/11_keyshare_b.sql) and it is
+#     the price of the split.
+#
+#     Use `docker compose down` WITHOUT -v.
+#
+#  3. HOW TO BACK UP AND RESTORE THESE VOLUMES - the restore is not obvious.
+#
+#     Back up, per store, while the container is stopped:
+#
+#         docker run --rm -v cv_keyshare_a_data:/from -v "%CD%":/to alpine \
+#           tar czf /to/keyshare-a-volume.tgz -C /from .
+#
+#     To RESTORE, do NOT pre-create the volume with `docker volume create`.
+#     These volumes are project-owned - Compose checks the
+#     com.docker.compose.project label - so a hand-created volume of the same
+#     name makes `up` fail with
+#
+#         volume "cv_keyshare_a_data" already exists but was not created by
+#         Docker Compose. Use `external: true`
+#
+#     Instead let Compose create it, then stream the archive into the stopped
+#     container's volume:
+#
+#         docker compose --env-file .env.docker up --no-start keyshare-a
+#         docker run --rm -v cv_keyshare_a_data:/to -v "%CD%":/from alpine \
+#           sh -c 'rm -rf /to/* && tar xzf /from/keyshare-a-volume.tgz -C /to'
+#         docker compose --env-file .env.docker up -d keyshare-a
+#
+#     The inverse hazard is worse than a failed restore: a volume that ALREADY
+#     holds an initialised data directory makes MySQL skip initialisation
+#     entirely and silently ignore MYSQL_ROOT_PASSWORD. A password you think you
+#     just set will not be the password on the server.
+#
+#  4. NOTHING IN THIS FILE HAS EVER RUN.
+#
+#     It is validated only by `docker compose --env-file .env.docker config`,
+#     which parses, interpolates and resolves cleanly. The Docker daemon is
+#     permission-denied for this account - see ADMIN-REQUESTS.md step 3, which
+#     is still the blocker - so no container here has been started, no init
+#     script has been executed, and no healthcheck has ever reported. Treat the
+#     first `up` as the first test.
+# ---------------------------------------------------------------------------
+
+
+# The project name is set explicitly rather than derived from the directory,
+# which contains a space and a typo. Volume names, network names and the output
+# of `docker compose ps` should not change because someone tidied a folder name.
+name: cv-keyshare
+
+
+services:
+
+  # -------------------------------------------------------------------------
+  #  STORE A
+  #
+  #  Holds AES-256-GCM(master share A) plus the wrapping-key share belonging to
+  #  B. Useless on its own, and that is the whole point - so this service is
+  #  written to be as boring and as independent as possible. It shares no
+  #  volume, no network and no credential with store B.
+  # -------------------------------------------------------------------------
+  keyshare-a:
+
+    # Pinned to a minor version, not :latest and not :8. A silent major upgrade
+    # underneath the only copy of half a key is not a risk worth taking for the
+    # convenience of a floating tag.
+    #
+    # ADMIN-REQUESTS.md:112 asked the endpoint team to allow this exact image
+    # pull, ~600 MB, once. That request covers mysql:8.4 and nothing else - the
+    # opt-in UI at the bottom of this file adds a second image that was never in
+    # that request. See the note there.
+    image: mysql:8.4
+
+    container_name: cv-keyshare-a
+
+    # The application refuses to start without both stores, so an unavailable
+    # store is an outage, not a warning. `unless-stopped` rather than `always`:
+    # if an operator deliberately stops a store - to take a cold copy of the
+    # volume, for instance - it must stay stopped.
+    restart: unless-stopped
+
+    # InnoDB needs to finish flushing before the process dies. The default 10s
+    # is a SIGKILL risk on the only copy of half the key; 60s is cheap insurance
+    # on a container that is doing nothing else.
+    stop_grace_period: 60s
+
+    environment:
+      # From .env.docker, never from this file. The `:?` form makes a missing
+      # value a hard startup error instead of an empty password: fail closed.
+      #
+      # Store A's password is set with interpolation rather than through
+      # `env_file:` on purpose. `env_file: .env.docker` would inject BOTH
+      # stores' passwords into BOTH containers, so anything that read the
+      # environment of store A - a shell in the container, a crash dump,
+      # `docker inspect` - would hand over store B's root password too. One
+      # credential that opens both stores rebuilds the master key. Interpolation
+      # keeps each container's environment down to its own secret.
+      MYSQL_ROOT_PASSWORD: ${KEYSHARE_A_ROOT_PASSWORD:?set KEYSHARE_A_ROOT_PASSWORD in .env.docker and start with --env-file .env.docker}
+
+      # MYSQL_ROOT_HOST is deliberately NOT set. '%' is already the default in
+      # the Docker Official `mysql` image, so setting it would be a no-op that
+      # reads like a decision. (It is `localhost` only in Oracle's separate
+      # mysql/mysql-server image, which this is not.)
+      #
+      # root@'%' is what we want regardless: provisioning runs from the Windows
+      # host over the published port, so it is not "localhost" from the server's
+      # point of view. What actually confines this account is the published-port
+      # binding to 127.0.0.1 below - not an account host pattern.
+
+      # MYSQL_DATABASE is deliberately NOT set either. The image would create
+      # the schema with its own default character set; db/10_keyshare_a.sql
+      # creates it as utf8mb4 / utf8mb4_0900_ai_ci and is the single source of
+      # truth for the schema name and collation whichever way the store is
+      # provisioned. Two things creating the same schema is how a subtle
+      # collation difference between store A and store B gets in.
+
+    command:
+      # Accounts here are 'user'@'%', so nothing depends on resolving a client
+      # name. Turning resolution off removes a DNS round trip from every
+      # connection, and removes reverse-DNS from the set of things that can
+      # change who a client appears to be.
+      - --skip-name-resolve
+      # This server holds one row that is read a handful of times per process
+      # start, so the default 128M pool is generous - but not smaller than 128M:
+      # innodb_buffer_pool_chunk_size defaults to 128M, and a pool below one
+      # chunk makes MySQL clamp the chunk size and log a startup warning in
+      # exactly the log you will be reading to confirm the store is healthy.
+      - --innodb-buffer-pool-size=128M
+
+    ports:
+      # 127.0.0.1 explicitly. Without the address Docker publishes on 0.0.0.0,
+      # which on this laptop means the corporate LAN and any other network it
+      # later joins can reach a MySQL server holding half the master key.
+      # Docker's port publishing writes its own NAT rules and is NOT filtered by
+      # Windows Firewall the way a native service is, so "the firewall will
+      # catch it" is not true here.
+      #
+      # ADMIN-REQUESTS.md:115 asked for 3308/3309 on localhost only, with no
+      # inbound firewall rule. This line is that promise in enforceable form.
+      - "127.0.0.1:3308:3306"
+
+    volumes:
+      # Read-only, and mounted as a single FILE rather than the directory, so
+      # container A cannot see container B's init script even by accident.
+      #
+      # The image runs what is in this directory on FIRST boot only, while the
+      # data directory is empty. On every later start it is ignored - so editing
+      # the .sql file will not retrofit a change into an existing store.
+      #
+      # WORTH REMOVING AFTER FIRST BOOT. This mount is a permanent startup
+      # dependency on a host path, for a file that is read exactly once. With
+      # `restart: unless-stopped` Docker Desktop auto-starts this container at
+      # login; if the D: drive share is not ready yet, or the project folder is
+      # renamed - which the header above openly invites, since the name contains
+      # a space and a typo - the container dies with "error while creating mount
+      # source path" and restart-loops. Half the key then goes down for a file
+      # that will never be read again. Once `npm run keystore:check` passes
+      # against this store, delete this line.
+      - ./db/10_keyshare_a.sql:/docker-entrypoint-initdb.d/10_keyshare_a.sql:ro
+      - keyshare_a_data:/var/lib/mysql
+
+    networks:
+      # One network per store. See the NETWORKS block at the bottom for what
+      # this does and does not buy - the isolation is real for the direct path
+      # and NOT airtight on Docker Desktop.
+      - store_a
+
+    healthcheck:
+      # `mysql -e 'SELECT 1'`, NOT `mysqladmin ping`.
+      #
+      # This was tested against a live MySQL 8.4.9: `mysqladmin ping` exits 0
+      # for a WRONG PASSWORD and 0 for a NONEXISTENT USER, because the server
+      # genuinely is running and answering - "Access denied" is a successful
+      # ping. So a ping-based check would report a store as healthy when no
+      # client can actually authenticate to it, and `up --wait` would return
+      # successfully on a store the application cannot use. A trivial query
+      # exits non-zero on access denied, so "healthy" means "a client can
+      # connect AND log in".
+      #
+      # --protocol=TCP is load-bearing. During first boot the entrypoint runs a
+      # temporary server with networking disabled to apply the init scripts; a
+      # socket-based check would report that transient server as healthy and
+      # --wait would return before the store was listening on 3306 at all.
+      #
+      # The password goes through MYSQL_PWD rather than --password so it never
+      # appears in the container's process list or in the healthcheck log kept
+      # by `docker inspect`. The `$$` escapes the `$` so Compose leaves the
+      # expansion to the shell inside the container instead of substituting at
+      # parse time.
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -P3306 -uroot -e ''SELECT 1'' >/dev/null 2>&1'
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # First boot has to initialise a data directory and run the init script.
+      # Failures during this window do not count against `retries`, so a slow
+      # first start is not reported as a broken store.
+      #
+      # Budget accordingly: 90s + 5 x 15s means a genuinely broken store can
+      # take ~165s to be marked unhealthy, and `up --wait` has no default
+      # timeout. Pass --wait-timeout 180.
+      start_period: 90s
+      start_interval: 5s
+
+
+  # -------------------------------------------------------------------------
+  #  STORE B
+  #
+  #  Structurally identical to A, and that is deliberate rather than lazy: two
+  #  stores with the same shape can be moved, backed up and restored by
+  #  different means without any code caring which is which. Only the contents
+  #  differ - B holds AES-256-GCM(master share B) plus the wrapping-key share
+  #  belonging to A.
+  #
+  #  B is not "the backup half". Neither store is primary. Every difference
+  #  below is a name or a number; if you find yourself giving B a different
+  #  image tag, a different flag or a different mount style, that asymmetry
+  #  will eventually be the reason a restore fails.
+  # -------------------------------------------------------------------------
+  keyshare-b:
+    image: mysql:8.4
+    container_name: cv-keyshare-b
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+    environment:
+      # A DIFFERENT password from store A's, and it matters more than it looks.
+      # The property ADMIN-REQUESTS.md:155-157 claims is "two separate servers,
+      # two separate administrators, and neither one's administrator able to
+      # read the other's key share". One shared root password quietly deletes
+      # the second half of that sentence.
+      MYSQL_ROOT_PASSWORD: ${KEYSHARE_B_ROOT_PASSWORD:?set KEYSHARE_B_ROOT_PASSWORD in .env.docker and start with --env-file .env.docker}
+
+    command:
+      - --skip-name-resolve
+      - --innodb-buffer-pool-size=128M
+
+    ports:
+      - "127.0.0.1:3309:3306"
+
+    volumes:
+      # Removable after first boot, for the same reason as store A's. See there.
+      - ./db/11_keyshare_b.sql:/docker-entrypoint-initdb.d/11_keyshare_b.sql:ro
+      - keyshare_b_data:/var/lib/mysql
+
+    networks:
+      - store_b
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql --protocol=TCP -h127.0.0.1 -P3306 -uroot -e ''SELECT 1'' >/dev/null 2>&1'
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+      start_interval: 5s
+
+
+  # -------------------------------------------------------------------------
+  #  THE BROWSER UI  -  OPT-IN, DEVELOPMENT ONLY
+  #
+  #  ----------------------------------------------------------------------
+  #   SAY THE UNCOMFORTABLE THING FIRST
+  #  ----------------------------------------------------------------------
+  #  A single web interface that can reach BOTH stores is a single process that
+  #  can rebuild the master key. Two SELECTs and the XOR described in
+  #  src/keystore.js are all it takes, and every barrier in the scheme -
+  #  separate schemas, separate accounts, separate servers, separate networks -
+  #  exists specifically to prevent one process from being in that position.
+  #
+  #  This service therefore WEAKENS the design. Not "looks risky": while it is
+  #  running and logged in to both servers, the split is decoration for the
+  #  duration. db/10_keyshare_a.sql:25-28 says exactly why:
+  #
+  #      "Putting both shares in one schema - or in the application's schema -
+  #       would mean one set of credentials could fetch both, and the split
+  #       would be decoration."
+  #
+  #  One browser session holding both logins is that sentence with "schema"
+  #  replaced by "PHP process". It is also the only web admin surface in a
+  #  project whose README.md:12 states there is no admin panel, and whose
+  #  application deliberately has no endpoint that returns decrypted data.
+  #
+  #  TWO THINGS IT ADDS THAT NOBODY ASKED THE ADMIN FOR. Worth knowing before
+  #  someone asks why the firewall/proxy request understated the ask:
+  #    * a SECOND ~570 MB image pull. ADMIN-REQUESTS.md:112 covers mysql:8.4
+  #      only, and quotes ~600 MB total. Host-based allowlisting means the pull
+  #      will probably still work, but the estimate was wrong.
+  #    * a THIRD published port. ADMIN-REQUESTS.md:115 asked for 3308 and 3309.
+  #      8081 was never requested. It is loopback-only, so no inbound firewall
+  #      rule is needed and :9's "nothing listens on the network" still holds.
+  #
+  #  It is here because it was asked for, and because inspecting two MySQL
+  #  servers from one place is a legitimate thing to want. What follows is the
+  #  honest set of limits, not a claim that they make it safe:
+  #
+  #   * profiles: ["ui"] - NOT started by `docker compose up`, and not by
+  #     `up --wait`. Verified: `config --services` lists only the two stores.
+  #     It exists only when someone types --profile ui. The stores do not
+  #     depend on it, so it can be killed at any moment with no effect on the
+  #     application. This is the strongest mitigation, because most of the time
+  #     the dangerous component does not exist at all.
+  #   * No PMA_USER / PMA_PASSWORD. Credentials are typed per session and never
+  #     written into this file, the env file, or the image. There is no stored
+  #     credential that opens both stores.
+  #   * PMA_ARBITRARY is deliberately absent (default off). The login form can
+  #     only reach the two hosts named below. It cannot be pointed at the
+  #     application's OWN database - the encrypted CVs and the audit chain.
+  #   * Published on 127.0.0.1 only, like the stores.
+  #   * restart: "no" - unlike the stores, this must never come back by itself
+  #     after a reboot. Opt-in means opt-in every time.
+  #
+  #  WHAT TO USE INSTEAD, for the thing this is usually wanted for:
+  #
+  #      npm run keystore:check
+  #
+  #  Read-only, connects as the two CONFINED accounts rather than root, prints
+  #  database/host/port/account per store, confirms both stores hold the same
+  #  generation, proves the key reconstructs, and proves each account cannot
+  #  read the other's schema - without either share's bytes ever reaching a
+  #  screen, and without putting both stores behind one process to do it. It
+  #  answers "are both stores healthy and in agreement", which is the actual
+  #  question. Prefer it. Reach for the UI only for what it is genuinely better
+  #  at: browsing an unfamiliar table, or seeing why a grant looks wrong.
+  #
+  #  If you use it: log in as cv_share_a / cv_share_b, NOT root. Those accounts
+  #  hold SELECT on one table and nothing else, so a mistake in the UI cannot
+  #  write to, drop or truncate a store. This does not fix the rebuild-the-key
+  #  problem - read access to both rows is all that needs - but it removes every
+  #  way to destroy a store by accident, which is the failure with no recovery.
+  #
+  #  Start it deliberately, and stop it when done:
+  #    docker compose --env-file .env.docker --profile ui up -d keyshare-ui
+  #    docker compose --env-file .env.docker --profile ui stop keyshare-ui
+  # -------------------------------------------------------------------------
+  keyshare-ui:
+    # phpMyAdmin rather than Adminer, for a scoping reason rather than a
+    # features one. Both can reach both servers; they differ in how much ELSE
+    # they can reach as a side effect.
+    #
+    #  * phpMyAdmin takes PMA_HOSTS as a list and renders a fixed, CLOSED
+    #    server chooser on one login page - which is literally the "both
+    #    servers in one view" that was asked for. The reachable set is declared
+    #    here and cannot be extended from the browser while PMA_ARBITRARY is
+    #    unset (the default).
+    #  * Adminer's official image has no server-list configuration.
+    #    ADMINER_DEFAULT_SERVER pre-fills one host, but the login form's Server
+    #    field stays FREE TEXT - so it reaches both stores only by being able
+    #    to reach anything the container can route to, including the
+    #    application's own MySQL. Pinning it to two servers means writing and
+    #    mounting a login-servers plugin: more moving parts, weaker result.
+    #
+    # Cost of the choice, plainly: phpMyAdmin is a full PHP application and the
+    # largest attack surface in this file. Pinned like mysql:8.4 is; 5.2.x is
+    # the tail of the 5.x line, so if this tag has moved, pin to whatever
+    # concrete 5.x-apache tag exists rather than to `latest`. This tag has NOT
+    # been verified to exist - no daemon here to pull it.
+    image: phpmyadmin:5.2-apache
+
+    container_name: cv-keyshare-ui
+
+    # The only service in this file that is not part of the normal stack.
+    # Without --profile ui it is not created, not started, and not waited on.
+    profiles:
+      - ui
+
+    restart: "no"
+
+    depends_on:
+      keyshare-a:
+        condition: service_healthy
+      keyshare-b:
+        condition: service_healthy
+
+    environment:
+      # Two hosts, one login page, one dropdown. These are container names on
+      # the two store networks, reached on MySQL's in-container port 3306 - the
+      # UI does NOT go via 127.0.0.1:3308/3309, so the published ports stay
+      # purely a host-side convenience.
+      #
+      # PMA_PORTS is omitted on purpose: it defaults to 3306 per server, so
+      # "3306,3306" would be noise that reads like a decision.
+      PMA_HOSTS: keyshare-a,keyshare-b
+
+      # The labels in the dropdown. Commas separate list entries, so the labels
+      # themselves must not contain commas - hence the dashes.
+      PMA_VERBOSES: store A - cv_keyshare_a,store B - cv_keyshare_b
+
+      # PMA_ARBITRARY is intentionally not set. Setting it to 1 would turn this
+      # into a client for every MySQL server reachable from this container,
+      # including the application's own database. Do not add it.
+
+      # No PMA_USER / PMA_PASSWORD: no stored credential, no auto-login, and a
+      # closed browser is a closed session.
+
+      # Do not advertise the PHP version in response headers. Small, free.
+      HIDE_PHP_VERSION: 1
+
+      # A one-row table needs no import capacity. A tiny upload limit removes
+      # bulk import as something that can happen here by accident.
+      UPLOAD_LIMIT: 1M
+
+    ports:
+      # 127.0.0.1 again. A web admin interface for the key stores must not be
+      # reachable from any other machine, ever. The port number is overridable
+      # because 8081 is a popular number; the address is not.
+      - "127.0.0.1:${KEYSHARE_UI_PORT:-8081}:80"
+
+    networks:
+      # Attached to both store networks. This is the compromise, stated plainly
+      # rather than hidden in a default network: it is the only container here
+      # that can talk to both stores, and it is why this service is opt-in.
+      - store_a
+      - store_b
+
+
+# ---------------------------------------------------------------------------
+#  VOLUMES
+#
+#  Names are set explicitly instead of being derived from the project name, so
+#  `docker volume ls` shows what these are without knowing which directory they
+#  were started from. Each store gets its own volume and they are never shared:
+#  one volume holding both data directories would put both shares inside a
+#  single backup artefact and inside a single accidental deletion.
+#
+#  A named volume - not a Windows bind mount - is load-bearing, not a
+#  preference. MySQL's data directory needs POSIX ownership and locking
+#  semantics that a bind-mounted Windows path does not provide.
+#
+#  These two volumes are the ONLY copies of the master key. Nothing in this
+#  repository backs them up: db-backup.js dumps four application tables over
+#  the restricted application account, which has no privilege on either
+#  key-share schema, and the archive it writes is itself sealed with a sub-key
+#  of the very key that lives here. Back them up separately, by different
+#  means, and store the two copies apart from each other. The backup and
+#  restore commands - including why you must NOT pre-create these volumes - are
+#  in note 3 of the header.
+# ---------------------------------------------------------------------------
+volumes:
+  keyshare_a_data:
+    name: cv_keyshare_a_data
+  keyshare_b_data:
+    name: cv_keyshare_b_data
+
+
+# ---------------------------------------------------------------------------
+#  NETWORKS
+#
+#  One per store, so that neither MySQL server sits on a network with the
+#  other. Compose would otherwise put every service on a shared default
+#  network, where container A could open a socket straight to container B and a
+#  compromise of either container would be a foothold next to the other share.
+#
+#  WHAT THIS IS WORTH, STATED HONESTLY - it is not airtight, and the limit is
+#  platform-specific:
+#
+#    * The DIRECT path is closed. There is no network on which A can resolve or
+#      dial B, and that is the path that matters for a compromised container
+#      probing its neighbours.
+#    * The path VIA THE HOST is probably NOT closed on Docker Desktop. Neither
+#      network is `internal: true`, so both containers keep a default route, and
+#      Docker Desktop injects host.docker.internal plus a host-loopback
+#      forwarder. A process inside container A may therefore be able to reach
+#      host.docker.internal:3309 - store B's published port on the host's
+#      127.0.0.1 - even though the two networks are separate. On plain Linux
+#      Docker Engine this does not work, because host-gateway offers no route to
+#      the host's loopback. This has NOT been tested here; there is no daemon to
+#      test it against. Do not present the two networks as a hard boundary until
+#      someone has actually tried it.
+#
+#  So the separation is defence in depth against lateral movement, not a
+#  guarantee that one container can never reach the other store. Valid
+#  credentials for store B are still needed either way, and those live only in
+#  .env on the host.
+#
+#  `internal: true` is not set, and the usual explanation for why is wrong.
+#  Publishing a port from an internal network breaks because Docker installs
+#  FORWARD-chain DROP rules for internal networks - not because "an internal
+#  network has no gateway". The access that matters is closed by binding the
+#  published ports to 127.0.0.1 instead. If a later Docker release makes
+#  internal networks compatible with loopback publishing, turn it on: it is
+#  what would actually close the host-loopback path described above.
+# ---------------------------------------------------------------------------
+networks:
+  store_a:
+    name: cv_keyshare_net_a
+  store_b:
+    name: cv_keyshare_net_b

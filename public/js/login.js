@@ -351,7 +351,7 @@
         showAlert(
           'warn',
           'No accounts are authorised on this server, so nobody can sign in. ' +
-            'Run:  npm run authorize -- your@email.com'
+            'Run locally: npm run vault:authorize'
         );
         el.sendBtn.disabled = true;
         return;

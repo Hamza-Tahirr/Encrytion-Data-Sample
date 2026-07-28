@@ -270,7 +270,7 @@ async function requestLoginCode(email, req = null) {
             `[auth] ${stamp}  CODE SEND FAILED  actor=<encrypted audit field> ` +
               `(${deliveryErrorClass})\n` +
               `        The user is waiting for a code that will never arrive. ` +
-              `Check the SMTP_* settings in .env.`
+              `Check the SMTP_* settings in the encrypted app vault.`
           );
 
           try {

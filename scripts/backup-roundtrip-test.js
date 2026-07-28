@@ -14,16 +14,15 @@ const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const crypto = require('node:crypto');
-const { promisify } = require('node:util');
-const { execFile } = require('node:child_process');
 const mysql = require('mysql2/promise');
 
 const config = require('../src/config');
+const { get: getConfigValue } = require('../src/config-source');
 const backupFormat = require('./lib/backup-format');
 const restore = require('./db-restore');
 const { loadAdminCredentials } = require('./lib/admin-db');
+const { execConfiguredNode } = require('./lib/configured-child');
 
-const execFileAsync = promisify(execFile);
 const DB_PATTERN = /^cv_collector_rt_[0-9a-f]{12}$/;
 const USER_PATTERN = /^cv_rt_[0-9a-f]{12}$/;
 
@@ -90,7 +89,7 @@ async function createRestrictedUser(connection, database, user, password) {
   }
 }
 
-function childEnvironment({
+function childConfiguration({
   tempRoot,
   database,
   user,
@@ -99,27 +98,30 @@ function childEnvironment({
   port,
 }) {
   return {
-    ...process.env,
-    NODE_ENV: 'test',
-    CV_TEST_PROJECT_ROOT: tempRoot,
-    PORT: String(port),
-    DB_HOST: config.db.host,
-    DB_PORT: String(config.db.port),
-    DB_NAME: database,
-    DB_USER: user,
-    DB_PASSWORD: password,
-    DB_CONNECTION_LIMIT: '3',
-    DB_ADMIN_USER: admin.user,
-    DB_ADMIN_PASSWORD: admin.password,
-    UPLOAD_DIR: 'uploads',
-    ENCRYPTION_ENABLED: 'true',
-    /* config.js loaded the real .env into this parent; pass the same master key
-     * without ever printing it. */
-    ENCRYPTION_KEY: process.env.ENCRYPTION_KEY,
-    SMTP_HOST: '',
-    SMTP_USER: '',
-    SMTP_PASSWORD: '',
-    AUTHORIZED_USERS: '',
+    app: {
+      NODE_ENV: 'test',
+      CV_TEST_PROJECT_ROOT: tempRoot,
+      PORT: String(port),
+      DB_HOST: config.db.host,
+      DB_PORT: String(config.db.port),
+      DB_NAME: database,
+      DB_USER: user,
+      DB_PASSWORD: password,
+      DB_CONNECTION_LIMIT: '3',
+      UPLOAD_DIR: 'uploads',
+      ENCRYPTION_ENABLED: 'true',
+      /* The disposable child needs the same data-encryption key to authenticate
+       * restored ciphertext. It travels over the anonymous configuration pipe. */
+      ENCRYPTION_KEY: getConfigValue('ENCRYPTION_KEY'),
+      SMTP_HOST: '',
+      SMTP_USER: '',
+      SMTP_PASSWORD: '',
+      AUTHORIZED_USERS: '',
+    },
+    admin: {
+      DB_ADMIN_USER: admin.user,
+      DB_ADMIN_PASSWORD: admin.password,
+    },
   };
 }
 
@@ -250,7 +252,7 @@ async function main() {
     await createRestrictedUser(adminConnection, database, user, password);
     disposableCreated = true;
 
-    const env = childEnvironment({
+    const childConfig = childConfiguration({
       tempRoot,
       database,
       user,
@@ -258,8 +260,7 @@ async function main() {
       admin,
       port,
     });
-    const restoreResult = await execFileAsync(
-      process.execPath,
+    const restoreResult = await execConfiguredNode(
       [
         path.join(config.projectRoot, 'scripts', 'db-restore.js'),
         '--file',
@@ -267,8 +268,10 @@ async function main() {
         '--apply',
       ],
       {
+        projectRoot: config.projectRoot,
         cwd: config.projectRoot,
-        env,
+        app: childConfig.app,
+        admin: childConfig.admin,
         windowsHide: true,
         timeout: 120_000,
         maxBuffer: 8 * 1024 * 1024,
@@ -282,12 +285,12 @@ async function main() {
     await compareRestoredRows(adminConnection, parsedRows);
     await compareRestoredFiles(tempRoot, archive);
 
-    const auditResult = await execFileAsync(
-      process.execPath,
+    const auditResult = await execConfiguredNode(
       [path.join(config.projectRoot, 'scripts', 'audit-verify.js')],
       {
+        projectRoot: config.projectRoot,
         cwd: config.projectRoot,
-        env,
+        app: childConfig.app,
         windowsHide: true,
         timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,

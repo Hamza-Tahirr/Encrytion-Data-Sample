@@ -106,7 +106,7 @@ router.post('/auth/request-code', requestLimiter, auth.requireSameOrigin, async 
     return res.status(503).json({
       ok: false,
       error: 'No accounts are authorised on this server, so nobody can sign in.',
-      help: 'Run:  npm run authorize -- your@email.com',
+      help: 'Run locally: npm run vault:authorize',
     });
   }
 
