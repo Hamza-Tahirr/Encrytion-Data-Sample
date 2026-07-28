@@ -30,6 +30,8 @@ const mysql = require('mysql2/promise');
 const config = require('../src/config');
 const cryptoModule = require('../src/crypto');
 const authModule = require('../src/auth');
+const mailer = require('../src/mailer');
+const { loadAdminCredentials } = require('./lib/admin-db');
 
 const BASE_URL = `http://localhost:${config.port}`;
 const FIXTURES = path.join(config.projectRoot, 'test-fixtures');
@@ -190,11 +192,16 @@ function sessionCookie(email = ALLOWED_EMAIL, overrides = {}) {
  * ======================================================================== */
 
 async function connectDb() {
+  /* The server under test still connects as restricted cv_app. This separate
+   * test-runner connection needs DELETE for scoped cleanup and ALTER/inspection
+   * privileges for destructive constraint tests, so it comes from .env.admin and
+   * never from the web config. */
+  const admin = loadAdminCredentials({ purpose: 'The end-to-end test runner' });
   db = await mysql.createConnection({
     host: config.db.host,
     port: config.db.port,
-    user: config.db.user,
-    password: config.db.password,
+    user: admin.user,
+    password: admin.password,
     database: config.db.database,
   });
 }
@@ -974,15 +981,10 @@ async function run() {
     return { status: response.status, body: json };
   }
 
-  const LOGIN_CODE_LOG = path.join(config.projectRoot, 'logs', 'login-codes.log');
-
-  function codeFromLog(to) {
-    // The file only exists once a code has actually been sent. Its absence after
-    // an unauthorised request is the expected result, not an error.
-    if (!fs.existsSync(LOGIN_CODE_LOG)) return null;
-    const lines = fs.readFileSync(LOGIN_CODE_LOG, 'utf8').trim().split('\n');
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      if (lines[i].includes(`to=${to}`)) return /code=(\d{6})/.exec(lines[i])[1];
+  async function codeFromLog(to) {
+    const records = await mailer.readDevelopmentCodes({ limit: 200 });
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      if (records[i].to === to) return records[i].code;
     }
     return null;
   }
@@ -998,7 +1000,7 @@ async function run() {
   async function waitForLoginCode(to, timeoutMs = 4000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const code = codeFromLog(to);
+      const code = await codeFromLog(to);
       if (code) return code;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -1009,7 +1011,7 @@ async function run() {
     /* THE anti-enumeration test. If the reply differed, the login form would be an
      * oracle for the allowlist - type addresses until one is accepted - and the
      * point of storing only an HMAC of the address would be lost. */
-    if (fs.existsSync(LOGIN_CODE_LOG)) await fsp.unlink(LOGIN_CODE_LOG);
+    if (fs.existsSync(mailer.LOG_FILE)) await fsp.unlink(mailer.LOG_FILE);
 
     browser.jar = {};
     const stranger = await browserPost('/auth/request-code', { email: email('stranger') });
@@ -1025,7 +1027,7 @@ async function run() {
 
     // And crucially: nothing was actually emailed.
     await new Promise((r) => setTimeout(r, 700));
-    assertEqual(codeFromLog(email('stranger')), null, 'no code was generated for it');
+    assertEqual(await codeFromLog(email('stranger')), null, 'no code was generated for it');
 
     browser.jar = {};
     const real = await browserPost('/auth/request-code', { email: ALLOWED_EMAIL });
@@ -2080,6 +2082,22 @@ async function run() {
   /* =====================================================================
    * Wrap up
    * ================================================================== */
+  await test('The complete audit chain and audited submission references verify', async () => {
+    const audit = require('../src/audit');
+    const appDb = require('../src/db');
+    try {
+      const verification = await audit.verifyChain();
+      assertTrue(
+        verification.ok,
+        `audit verification reported: ${verification.problems
+          .map((problem) => problem.kind)
+          .join(', ')}`
+      );
+    } finally {
+      await appDb.close().catch(() => {});
+    }
+  });
+
   section('Cleanup');
   const removed = await cleanup();
   console.log(`  Removed ${removed} test file(s) and all e2etest.* rows.`);

@@ -2,8 +2,8 @@
 --  CV / RESUME COLLECTOR  --  ENCRYPTED DATABASE SCHEMA
 --  MySQL 8.0+
 --
---  Run as your own MySQL user (HamzaTahir), NOT as root:
---    mysql -h 127.0.0.1 -P 3307 -u HamzaTahir -p < db/01_schema.sql
+--  Run as your own MySQL administrator account, NOT as root:
+--    mysql -h 127.0.0.1 -P 3307 -u <admin-user> -p < db/01_schema.sql
 --  or simply:
 --    npm run db:setup
 --

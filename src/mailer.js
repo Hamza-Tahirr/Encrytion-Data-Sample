@@ -7,7 +7,7 @@
  *  IT WORKS WITHOUT SMTP, ON PURPOSE
  * ===========================================================================
  * If no SMTP settings are configured, this falls back to writing the code to the
- * server console and to `logs/login-codes.log`. The application is then fully
+ * server console and to an encrypted `logs/login-codes.enc` file. The application is then fully
  * usable immediately - you can log in and see the whole flow before you have
  * arranged an email provider.
  *
@@ -19,12 +19,14 @@
  * ===========================================================================
  *  THE DEV FALLBACK IS NOT SAFE FOR PRODUCTION, AND SAYS SO
  * ===========================================================================
- * Writing login codes to a log file means anyone who can read that file can log
- * in. That is fine on your own machine and unacceptable anywhere else, so:
+ * Printing login codes to a console means anyone who can read that console can
+ * log in. The on-disk fallback is encrypted and authenticated, but production
+ * still refuses this mode because the live console disclosure remains, so:
  *
  *   * The fallback REFUSES to run when NODE_ENV=production. The server will not
  *     start rather than quietly print codes on a live host.
- *   * The log file is git-ignored.
+ *   * The encrypted log file is git-ignored and cannot be opened without the
+ *     application encryption key.
  *   * Every fallback write carries a warning banner.
  *
  * A convenience that fails safe is a convenience. One that fails open is a
@@ -33,13 +35,14 @@
 
 'use strict';
 
-const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const config = require('./config');
+const cryptoModule = require('./crypto');
 
 const LOG_DIR = path.join(config.projectRoot, 'logs');
-const LOG_FILE = path.join(LOG_DIR, 'login-codes.log');
+const LOG_FILE = path.join(LOG_DIR, 'login-codes.enc');
+const MAX_LOG_RECORD_BYTES = 1024 * 1024;
 
 /* Built lazily on first send. Creating a transport opens no connection, but
  * requiring nodemailer at module load would pull it in even when SMTP is not
@@ -55,11 +58,13 @@ function getTransport() {
   transport = nodemailer.createTransport({
     host: config.smtp.host,
     port: config.smtp.port,
-    /* `secure` means "TLS from the first byte", which is port 465. On 587 the
-     * connection starts plain and upgrades with STARTTLS, so secure must be
-     * false there - nodemailer negotiates the upgrade itself. Setting it wrong is
-     * the most common cause of "connection timeout" against a working server. */
+    /* `secure` means "TLS from the first byte", which is port 465. Other ports
+     * start with SMTP and MUST upgrade with STARTTLS. requireTLS prevents a
+     * server/network downgrade from sending credentials or login codes over a
+     * plaintext connection. */
     secure: config.smtp.port === 465,
+    requireTLS: config.smtp.port !== 465,
+    tls: { minVersion: 'TLSv1.2' },
     auth: config.smtp.user
       ? { user: config.smtp.user, pass: config.smtp.password }
       : undefined,
@@ -143,7 +148,7 @@ async function writeToConsoleAndLog(to, code, expiresInMinutes) {
     '  ' + '='.repeat(64),
     '  LOGIN CODE (no SMTP configured - this is the development fallback)',
     '  ' + '='.repeat(64),
-    `    to      : ${to}`,
+    '    recipient: <encrypted on disk; not printed>',
     `    CODE    : ${code}`,
     `    expires : ${expiresInMinutes} minutes`,
     '  ' + '='.repeat(64),
@@ -154,19 +159,74 @@ async function writeToConsoleAndLog(to, code, expiresInMinutes) {
 
   console.log(line);
 
-  /* Also append to a file, because a code that scrolls off the terminal while you
-   * were reading the browser is genuinely annoying. Git-ignored. */
+  /* Also append an independently encrypted/authenticated frame to disk, because
+   * a code that scrolls off the terminal while the browser is open is genuinely
+   * annoying. The plaintext JSON exists only in this process long enough to seal
+   * it; neither the email address nor the code is readable in the file.
+   *
+   * Format: [4-byte big-endian encrypted-blob length][CVENC blob], repeated.
+   * Each record has a fresh IV and its own HMAC through encryptFile(), so one
+   * damaged record cannot make a later one unauthenticated.
+   */
   try {
-    await fsp.mkdir(LOG_DIR, { recursive: true });
-    await fsp.appendFile(
-      LOG_FILE,
-      `${new Date().toISOString()}  to=${to}  code=${code}  expires_in=${expiresInMinutes}m\n`,
+    const plaintext = Buffer.from(
+      JSON.stringify({
+        at: new Date().toISOString(),
+        to,
+        code,
+        expiresInMinutes,
+      }),
       'utf8'
     );
+    const { blob } = cryptoModule.encryptFile(config.encryption.keys, plaintext);
+    const length = Buffer.allocUnsafe(4);
+    length.writeUInt32BE(blob.length, 0);
+
+    await fsp.mkdir(LOG_DIR, { recursive: true });
+    await fsp.appendFile(LOG_FILE, Buffer.concat([length, blob]));
   } catch (err) {
     // Not being able to write the log must never break the login.
-    console.error(`[mailer] Could not write ${LOG_FILE}: ${err.message}`);
+    console.error(`[mailer] Could not write encrypted fallback log ${LOG_FILE}: ${err.message}`);
   }
+}
+
+/**
+ * Decrypt the local development fallback records.
+ *
+ * This is intentionally not exposed over HTTP. It exists for the E2E suite and
+ * for a developer who owns ENCRYPTION_KEY; callers without the key fail the file
+ * HMAC before any record is decrypted.
+ */
+async function readDevelopmentCodes({ limit = 100 } = {}) {
+  let bytes;
+  try {
+    bytes = await fsp.readFile(LOG_FILE);
+  } catch (err) {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  }
+
+  const records = [];
+  let offset = 0;
+  while (offset < bytes.length) {
+    if (bytes.length - offset < 4) {
+      throw new Error('Encrypted login-code log is truncated before a frame length.');
+    }
+    const length = bytes.readUInt32BE(offset);
+    offset += 4;
+    if (length <= 0 || length > MAX_LOG_RECORD_BYTES || offset + length > bytes.length) {
+      throw new Error('Encrypted login-code log contains an invalid or truncated frame.');
+    }
+    const plaintext = cryptoModule.decryptFile(
+      config.encryption.keys,
+      bytes.subarray(offset, offset + length)
+    );
+    offset += length;
+    const record = JSON.parse(plaintext.toString('utf8'));
+    records.push(record);
+  }
+
+  return records.slice(-Math.max(0, Number(limit) || 0));
 }
 
 /* ===========================================================================
@@ -233,8 +293,9 @@ function assertSafeForEnvironment() {
   if (config.isProduction && !config.smtp.configured) {
     throw new Error(
       'NODE_ENV=production but no SMTP is configured.\n' +
-        '  The development fallback writes login codes to the console and to\n' +
-        `  ${LOG_FILE} - anyone who can read that can sign in.\n` +
+        '  The development fallback prints login codes to the server console.\n' +
+        '  Anyone who can watch that console can sign in, even though the disk\n' +
+        `  fallback (${LOG_FILE}) is encrypted.\n` +
         '  Refusing to start. Configure SMTP_HOST / SMTP_PORT / SMTP_USER /\n' +
         '  SMTP_PASSWORD in .env, or run with NODE_ENV=development.'
     );
@@ -245,5 +306,6 @@ module.exports = {
   sendLoginCode,
   verifyConnection,
   assertSafeForEnvironment,
+  readDevelopmentCodes,
   LOG_FILE,
 };

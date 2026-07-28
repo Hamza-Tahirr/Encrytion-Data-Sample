@@ -50,7 +50,21 @@ const config = require('./config');
 const cryptoModule = require('./crypto');
 const otp = require('./otp');
 const mailer = require('./mailer');
+const audit = require('./audit');
 const { validateEmail } = require('./validators');
+
+/* ===========================================================================
+ *  AUDIT DURABILITY IS PART OF AUTHORIZATION
+ *
+ * A valid login operation does not complete unless its audit row commits AND the
+ * signed checkpoint outside MySQL advances. Both allowlisted and non-allowlisted
+ * code requests await exactly that same work, preserving the response symmetry
+ * that prevents allowlist enumeration.
+ *
+ * Email delivery remains asynchronous because waiting for SMTP would reveal which
+ * addresses are allowlisted through response time. A delivery failure is itself
+ * written as a required audit event in that background task.
+ * ======================================================================== */
 
 const keys = config.encryption.keys;
 
@@ -167,7 +181,7 @@ function clearCookie(res, name) {
  *          `accepted` is about the FORM (was the address well-formed and are we
  *          not in a cooldown) - never about whether the address is authorised.
  */
-async function requestLoginCode(email) {
+async function requestLoginCode(email, req = null) {
   const validated = validateEmail(email);
   if (!validated.ok) {
     return { accepted: false, reason: validated.message, cooldownSeconds: 0, challengeToken: null };
@@ -204,33 +218,86 @@ async function requestLoginCode(email) {
    * leaking the allowlist. */
   const challenge = otp.issue(address);
 
+  /* Record the request BEFORE triggering email or returning a challenge token.
+   * Both branches write one required entry with the same encrypted personal
+   * fields, so audit durability does not become an allowlist timing oracle. */
+  try {
+    await audit.recordRequired(
+      audit.fromRequest(req, {
+        eventType: allowed ? audit.EVENT.LOGIN_CODE_REQUESTED : audit.EVENT.LOGIN_CODE_DENIED,
+        outcome: allowed ? audit.OUTCOME.OK : audit.OUTCOME.DENIED,
+        actor: address,
+        detail: allowed
+          ? {
+              challenge: challenge.challengeId.slice(0, 8),
+              ttlMinutes: config.otp.ttlSeconds / 60,
+            }
+          : { reason: 'not on the allowlist' },
+      })
+    );
+  } catch (err) {
+    /* No email has been triggered and no token has been returned. Destroy the
+     * in-memory code too, so an audit outage cannot leave an untracked challenge
+     * that later becomes a session. */
+    otp.cancel(address);
+    throw err;
+  }
+
   const stamp = new Date().toISOString();
   if (allowed) {
-    console.log(`[auth] ${stamp}  CODE REQUESTED  ${address}`);
+    console.log(`[auth] ${stamp}  CODE REQUESTED  actor=<encrypted audit field>`);
     /* Fire and forget - deliberately NOT awaited.
      *
      * Two reasons. Timing: awaiting would make an authorised address measurably
      * slower to respond than an unauthorised one, which is the leak this whole
      * function is built to avoid. Robustness: an SMTP server that is slow or down
      * must not hang the HTTP response. */
-    mailer
-      .sendLoginCode(address, challenge.code)
-      .then((info) => {
-        console.log(`[auth] ${stamp}  CODE SENT       ${address}  via ${info.via}`);
-      })
-      .catch((err) => {
-        /* The user has already been told "a code has been sent". They will simply
-         * never receive it, so this log line is the only evidence - make it loud. */
-        console.error(
-          `[auth] ${stamp}  CODE SEND FAILED  ${address}  - ${err.message}\n` +
-            `        The user is waiting for a code that will never arrive. ` +
-            `Check the SMTP_* settings in .env.`
-        );
-      });
+    setImmediate(() => {
+      void mailer
+        .sendLoginCode(address, challenge.code)
+        .then((info) => {
+          console.log(`[auth] ${stamp}  CODE SENT       via ${info.via}`);
+        })
+        .catch(async (err) => {
+          /* The response has already said delivery will occur if this address is
+           * authorised, but this user will never receive it. Preserve that failure
+           * in the same durable chain. SMTP messages can echo the recipient, so
+           * the raw error belongs only in the encrypted audit detail, never the
+           * plaintext console. */
+          const deliveryErrorClass =
+            err && typeof err.code === 'string' ? err.code.slice(0, 40) : 'delivery-error';
+          console.error(
+            `[auth] ${stamp}  CODE SEND FAILED  actor=<encrypted audit field> ` +
+              `(${deliveryErrorClass})\n` +
+              `        The user is waiting for a code that will never arrive. ` +
+              `Check the SMTP_* settings in .env.`
+          );
+
+          try {
+            await audit.recordRequired(
+              audit.fromRequest(req, {
+                eventType: audit.EVENT.LOGIN_CODE_DELIVERY_FAILED,
+                outcome: audit.OUTCOME.FAILED,
+                actor: address,
+                detail: {
+                  challenge: challenge.challengeId.slice(0, 8),
+                  reason: err && err.message ? String(err.message) : 'unknown delivery failure',
+                },
+              })
+            );
+          } catch (auditErr) {
+            console.error(
+              `[audit] FAILED to record login code delivery failure: ${auditErr.message}`
+            );
+          }
+        });
+    });
   } else {
     /* Logged as a warning, not silently dropped. An unauthorised address turning
      * up here is the one signal that somebody is probing the login. */
-    console.warn(`[auth] ${stamp}  CODE DENIED     ${address}  - not on the allowlist`);
+    console.warn(
+      `[auth] ${stamp}  CODE DENIED     actor=<encrypted audit field> - not on the allowlist`
+    );
   }
 
   /* The challenge cookie. Signed, so the browser cannot alter which challenge it
@@ -269,15 +336,31 @@ const VERIFY = Object.freeze({
  * @returns {{result: string, attemptsLeft?: number, email?: string,
  *            sessionToken?: string}}
  */
-function verifyLoginCode(req, submittedCode) {
+async function verifyLoginCode(req, submittedCode) {
   const challengeToken = parseCookies(req)[CHALLENGE_COOKIE];
-  if (!challengeToken) return { result: VERIFY.NO_CHALLENGE };
+  if (!challengeToken) {
+    await audit.recordRequired(
+      audit.fromRequest(req, {
+        eventType: audit.EVENT.LOGIN_DENIED,
+        outcome: audit.OUTCOME.DENIED,
+        detail: { reason: 'no challenge cookie' },
+      })
+    );
+    return { result: VERIFY.NO_CHALLENGE };
+  }
 
   const challenge = cryptoModule.verifySession(keys, challengeToken, config.session.epoch);
   if (!challenge || challenge.purpose !== 'login-challenge') {
     /* Either forged, or the ten minutes elapsed. The purpose check matters: the
      * session cookie is signed with the same key, so without it a valid session
      * token could be presented here as a challenge. */
+    await audit.recordRequired(
+      audit.fromRequest(req, {
+        eventType: audit.EVENT.LOGIN_DENIED,
+        outcome: audit.OUTCOME.DENIED,
+        detail: { reason: 'invalid, expired, or wrong-purpose challenge token' },
+      })
+    );
     return { result: VERIFY.NO_CHALLENGE };
   }
 
@@ -286,20 +369,67 @@ function verifyLoginCode(req, submittedCode) {
   switch (outcome.result) {
     case otp.RESULT.NO_CHALLENGE:
     case otp.RESULT.WRONG_CHALLENGE:
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGIN_DENIED,
+          outcome: audit.OUTCOME.DENIED,
+          actor: challenge.email,
+          detail: {
+            reason:
+              outcome.result === otp.RESULT.WRONG_CHALLENGE
+                ? 'challenge identifier mismatch'
+                : 'challenge is no longer active',
+          },
+        })
+      );
       return { result: VERIFY.NO_CHALLENGE };
     case otp.RESULT.EXPIRED:
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGIN_CODE_EXPIRED,
+          outcome: audit.OUTCOME.FAILED,
+          actor: challenge.email,
+        })
+      );
       return { result: VERIFY.EXPIRED };
     case otp.RESULT.TOO_MANY_ATTEMPTS:
       console.warn(
-        `[auth] ${new Date().toISOString()}  CODE LOCKED     ${challenge.email}  ` +
+        `[auth] ${new Date().toISOString()}  CODE LOCKED     actor=<encrypted audit field> ` +
           `- ${config.otp.maxAttempts} wrong attempts, challenge destroyed`
+      );
+      /* The most important login event to have a durable record of. Five wrong
+       * codes against one address is either a person fat-fingering, or the visible
+       * end of a brute-force attempt - and the IP is the only way to tell. */
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGIN_CODE_LOCKED,
+          outcome: audit.OUTCOME.DENIED,
+          actor: challenge.email,
+          detail: { maxAttempts: config.otp.maxAttempts, challengeDestroyed: true },
+        })
       );
       return { result: VERIFY.LOCKED };
     case otp.RESULT.WRONG_CODE:
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGIN_BAD_CODE,
+          outcome: audit.OUTCOME.FAILED,
+          actor: challenge.email,
+          detail: { attemptsLeft: outcome.attemptsLeft },
+        })
+      );
       return { result: VERIFY.WRONG_CODE, attemptsLeft: outcome.attemptsLeft };
     case otp.RESULT.OK:
       break;
     default:
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGIN_DENIED,
+          outcome: audit.OUTCOME.FAILED,
+          actor: challenge.email,
+          detail: { reason: 'unrecognised OTP verification outcome' },
+        })
+      );
       return { result: VERIFY.NO_CHALLENGE };
   }
 
@@ -315,13 +445,22 @@ function verifyLoginCode(req, submittedCode) {
    * in. Belt and braces where the two features meet. */
   if (!cryptoModule.isAllowlisted(keys, challenge.email, config.auth.allowedHashes)) {
     console.warn(
-      `[auth] ${new Date().toISOString()}  LOGIN DENIED    ${challenge.email}  ` +
+      `[auth] ${new Date().toISOString()}  LOGIN DENIED    actor=<encrypted audit field> ` +
         `- correct code but not on the allowlist`
+    );
+    /* Somebody had a VALID code for an address that is not authorised. That is
+     * either the allowlist changing mid-session or something genuinely wrong, and
+     * it must be impossible to lose. */
+    await audit.recordRequired(
+      audit.fromRequest(req, {
+        eventType: audit.EVENT.LOGIN_DENIED,
+        outcome: audit.OUTCOME.DENIED,
+        actor: challenge.email,
+        detail: { reason: 'correct code but not on the allowlist' },
+      })
     );
     return { result: VERIFY.NOT_ALLOWED };
   }
-
-  console.log(`[auth] ${new Date().toISOString()}  LOGIN OK        ${challenge.email}`);
 
   const sessionToken = cryptoModule.signSession(
     keys,
@@ -333,7 +472,33 @@ function verifyLoginCode(req, submittedCode) {
     config.session.epoch
   );
 
-  return { result: VERIFY.OK, email: challenge.email, sessionToken };
+  /* Recover the session's `jti` by verifying the token we just signed.
+   *
+   * signSession() generates the jti internally and returns only the token, so this
+   * is how the id becomes visible to us. It looks redundant - verifying something
+   * we signed a line ago - but it costs one HMAC and it means the audit log and the
+   * cookie carry THE SAME identifier by construction rather than by two parallel
+   * pieces of code that could drift apart. That identifier is what lets
+   * `npm run audit:show --sessions` group everything one login went on to do. */
+  const issued = cryptoModule.verifySession(keys, sessionToken, config.session.epoch);
+  const sessionId = issued ? issued.jti : null;
+
+  /* Do not let this token reach the route until the LOGIN_OK entry and its
+   * external signed checkpoint are both durable. The route awaits this function
+   * before setting the session cookie. */
+  await audit.recordRequired(
+    audit.fromRequest(req, {
+      eventType: audit.EVENT.LOGIN_OK,
+      outcome: audit.OUTCOME.OK,
+      actor: challenge.email,
+      sessionId,
+      detail: { sessionTtlHours: config.session.ttlSeconds / 3600 },
+    })
+  );
+
+  console.log(`[auth] ${new Date().toISOString()}  LOGIN OK        actor=<encrypted audit field>`);
+
+  return { result: VERIFY.OK, email: challenge.email, sessionToken, sessionId };
 }
 
 /** Abandon a pending challenge - "use a different address". */
@@ -378,7 +543,7 @@ function getSession(req) {
    * hours later. Revocation you cannot rely on is not revocation. */
   if (!cryptoModule.isAllowlisted(keys, claims.email, config.auth.allowedHashes)) {
     console.warn(
-      `[auth] Session rejected for ${claims.email} - no longer on the allowlist.`
+      '[auth] Session rejected for actor=<encrypted audit field> - no longer on the allowlist.'
     );
     return null;
   }

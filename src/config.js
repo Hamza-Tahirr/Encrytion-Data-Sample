@@ -57,7 +57,18 @@ function positiveInt(key, fallback) {
   return n;
 }
 
-const projectRoot = path.resolve(__dirname, '..');
+const sourceProjectRoot = path.resolve(__dirname, '..');
+/* Test/recovery harnesses need logs and uploads outside the real project while
+ * exercising the unmodified modules. Honour an explicit absolute root only in
+ * NODE_ENV=test; production/development can never be redirected accidentally by
+ * a stray environment variable. */
+const testProjectRoot = optional('CV_TEST_PROJECT_ROOT', '');
+if (testProjectRoot && optional('NODE_ENV', 'development') !== 'test') {
+  throw new Error('CV_TEST_PROJECT_ROOT is allowed only when NODE_ENV=test.');
+}
+const projectRoot = testProjectRoot
+  ? path.resolve(testProjectRoot)
+  : sourceProjectRoot;
 const uploadDirSetting = optional('UPLOAD_DIR', 'uploads');
 
 const config = Object.freeze({
@@ -67,6 +78,12 @@ const config = Object.freeze({
 
   projectRoot,
 
+  /* The only database credentials the long-running web process may load.
+   *
+   * DB_USER must be the restricted cv_app account described in db/02. Elevated
+   * credentials deliberately do not exist in this config object and do not belong
+   * in .env. CLI tools that genuinely need DDL/DELETE load .env.admin through
+   * scripts/lib/admin-db.js, a module nothing under src/ imports. */
   db: Object.freeze({
     host: optional('DB_HOST', '127.0.0.1'),
     port: positiveInt('DB_PORT', 3307),
@@ -101,9 +118,10 @@ const config = Object.freeze({
   /* SMTP, for delivering login codes.
    *
    * NOT `required()`, deliberately. With no SMTP the app still starts and login
-   * still WORKS - the code is written to the server console and to
-   * logs/login-codes.log instead. So the whole flow is usable before you have
-   * arranged an email provider.
+   * still WORKS - the code is written to the server console and an authenticated,
+   * encrypted record is appended to logs/login-codes.enc. So the whole flow is
+   * usable before you have arranged an email provider without leaving a plaintext
+   * code or recipient address on disk.
    *
    * The previous Google Sign-In version could not be used at all until an OAuth
    * client existed. A login that is unusable until an external service is set up

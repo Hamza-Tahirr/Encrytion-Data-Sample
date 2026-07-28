@@ -2,7 +2,7 @@
 --  ONE-LINE DECRYPTION HELPERS
 --
 --  Install once:
---    mysql -h 127.0.0.1 -P 3307 -u HamzaTahir -p < db/04_decrypt_helpers.sql
+--    mysql -h 127.0.0.1 -P 3307 -u <admin-user> -p < db/04_decrypt_helpers.sql
 --
 --  Then in Workbench you only ever need ONE line, and you can run it with a
 --  plain Ctrl+Enter:

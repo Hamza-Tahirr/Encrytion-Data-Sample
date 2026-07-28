@@ -38,10 +38,9 @@
  *
  * CONSEQUENCE WORTH KNOWING: change ENCRYPTION_KEY and every entry in
  * AUTHORIZED_USERS becomes meaningless - the hashes were computed with the old
- * key. `npm run key:rotate` does not fix this, because it has no way to know
- * which addresses the hashes came from. After rotating, re-run this script for
- * each authorised person. It is in the guide, and it is the one thing about this
- * design that will catch you out.
+ * key. This release therefore refuses key rotation entirely until one
+ * rollback-safe migration can cover the allowlist, audit evidence, backups,
+ * sessions, OTPs and encrypted application data together.
  *
  * ===========================================================================
  *  WHAT THIS CANNOT DO - be clear about it

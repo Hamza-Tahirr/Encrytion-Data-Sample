@@ -47,6 +47,7 @@ const mysql = require('mysql2/promise');
 
 const config = require('../src/config');
 const cryptoModule = require('../src/crypto');
+const { loadAdminCredentials } = require('./lib/admin-db');
 
 const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
@@ -197,14 +198,15 @@ Then run:
     process.exit(1);
   }
 
+  const admin = loadAdminCredentials({ purpose: 'Encryption migration' });
   console.log(`${BOLD}Migrating cv_collector to the encrypted schema${RESET}`);
-  console.log(`${DIM}${config.db.host}:${config.db.port} as ${config.db.user}${RESET}`);
+  console.log(`${DIM}${config.db.host}:${config.db.port} as ${admin.user} (${admin.source})${RESET}`);
 
   const conn = await mysql.createConnection({
     host: config.db.host,
     port: config.db.port,
-    user: config.db.user,
-    password: config.db.password,
+    user: admin.user,
+    password: admin.password,
     database: config.db.database,
     // The migration moves whole file bodies around; give it room.
     maxAllowedPacket: 64 * 1024 * 1024,

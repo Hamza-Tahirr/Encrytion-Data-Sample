@@ -58,6 +58,108 @@ const pool = mysql.createPool({
   multipleStatements: false,
 });
 
+/* The web process is allowed exactly these database capabilities and no more.
+ *
+ * This is checked at startup against SHOW GRANTS. Keeping the check here matters:
+ * a carefully written provisioning script is not proof that .env still points at
+ * the restricted account six months later. If somebody accidentally puts an
+ * administrator back into DB_USER, the safest behaviour is to refuse to open the
+ * HTTP port and explain why.
+ */
+function expectedApplicationGrants() {
+  const database = config.db.database;
+  return new Map([
+    ['*.*', new Set(['USAGE'])],
+    [`${database}.candidates`, new Set(['SELECT', 'INSERT', 'UPDATE'])],
+    [`${database}.resumes`, new Set(['SELECT', 'INSERT'])],
+    [`${database}.audit_log`, new Set(['SELECT', 'INSERT'])],
+    [`${database}.audit_chain_head`, new Set(['SELECT', 'UPDATE'])],
+    [`${database}.v_candidate_submissions`, new Set(['SELECT'])],
+  ]);
+}
+
+function parseGrantLine(line) {
+  const raw = String(line);
+  const match = /^GRANT (.+?) ON (\S+) TO /i.exec(raw);
+  if (!match) return null;
+  return {
+    scope: match[2].replace(/`/g, ''),
+    privileges: match[1]
+      .split(',')
+      .map((value) => value.trim().toUpperCase()),
+    /* SHOW GRANTS appends this after the account expression. It is authority to
+     * delegate privileges and is therefore excessive even when the verbs before
+     * it happen to match our allowlist exactly. */
+    grantOption: /\bWITH\s+GRANT\s+OPTION\b/i.test(raw),
+  };
+}
+
+async function verifyLeastPrivilegeGrants(conn) {
+  const [rows] = await conn.query('SHOW GRANTS');
+  const expected = expectedApplicationGrants();
+  const seen = new Map();
+  const unexpected = [];
+
+  for (const row of rows) {
+    const raw = String(Object.values(row)[0] || '');
+    const parsed = parseGrantLine(raw);
+    if (!parsed) {
+      /* A role grant has no "ON <scope>". Roles can add effective privileges
+       * that are not visible in the table grants below, so accepting one here
+       * would make the exact allowlist meaningless. */
+      unexpected.push(raw || '(unreadable SHOW GRANTS row)');
+      continue;
+    }
+
+    const allowed = expected.get(parsed.scope);
+    if (!allowed || parsed.grantOption) {
+      unexpected.push(raw);
+      continue;
+    }
+
+    if (!seen.has(parsed.scope)) seen.set(parsed.scope, new Set());
+    for (const privilege of parsed.privileges) {
+      /* Column-scoped grants such as SELECT(email_ct) are not equivalent to the
+       * table grant in the allowlist. Do not erase the parenthesised scope while
+       * parsing or a weaker/different grant can masquerade as the required one. */
+      if (
+        privilege.includes('(') ||
+        privilege === 'ALL' ||
+        privilege === 'ALL PRIVILEGES' ||
+        !allowed.has(privilege)
+      ) {
+        unexpected.push(raw);
+      } else {
+        seen.get(parsed.scope).add(privilege);
+      }
+    }
+  }
+
+  const missing = [];
+  for (const [scope, required] of expected) {
+    const present = seen.get(scope) || new Set();
+    for (const privilege of required) {
+      if (!present.has(privilege)) missing.push(`${privilege} ON ${scope}`);
+    }
+  }
+
+  if (unexpected.length > 0 || missing.length > 0) {
+    const err = new Error(
+      'The web application database account is not the exact least-privilege account. ' +
+        'Refusing to start with excessive or incomplete grants.\n' +
+        (unexpected.length
+          ? `  Unexpected grant(s):\n  - ${[...new Set(unexpected)].join('\n  - ')}\n`
+          : '') +
+        (missing.length ? `  Missing grant(s):\n  - ${missing.join('\n  - ')}\n` : '') +
+        '  Repair and verify it with:  npm run db:app-user'
+    );
+    err.code = 'APP_DB_GRANTS_UNSAFE';
+    throw err;
+  }
+
+  return true;
+}
+
 /**
  * Run a query using a PREPARED STATEMENT.
  *
@@ -109,12 +211,22 @@ async function withTransaction(callback) {
   // Take one dedicated connection. A transaction MUST stay on a single
   // connection - BEGIN on one and COMMIT on another would do nothing useful.
   const conn = await pool.getConnection();
+  let commitStarted = false;
   try {
     await conn.beginTransaction();
     const result = await callback(conn);
+    commitStarted = true;
     await conn.commit();
     return result;
   } catch (err) {
+    /* A network failure while COMMIT is in flight has an ambiguous outcome: the
+     * server may have committed and only the acknowledgement was lost. Callers
+     * that also wrote a filesystem object must reconcile against the database
+     * before deleting that object, or they can turn a successful commit into a
+     * broken row that points at a missing file. */
+    if (commitStarted && err && typeof err === 'object') {
+      err.transactionCommitUncertain = true;
+    }
     // Rolling back can itself fail (e.g. the connection died). If it does we
     // still want to surface the ORIGINAL error, which is the useful one, so
     // we swallow the rollback error deliberately.
@@ -144,18 +256,27 @@ async function verifyConnection() {
       'SELECT VERSION() AS version, DATABASE() AS db, CURRENT_USER() AS user'
     );
 
+    await verifyLeastPrivilegeGrants(conn);
+
     // information_schema is a built-in database that describes the database.
     // Here we ask it "do my tables exist?" instead of guessing.
+    /* The audit tables are checked here too, and that is deliberate. Without this,
+     * a missing audit schema would surface as a failed login hours later, buried in
+     * a caught error - and audit.record() tolerates failures by design, so it could
+     * go unnoticed for a long time. A table this application depends on for its
+     * integrity guarantees should stop startup, not degrade quietly. */
+    const REQUIRED = ['candidates', 'resumes', 'audit_log', 'audit_chain_head'];
+
     const [tables] = await conn.query(
       `SELECT TABLE_NAME
          FROM information_schema.TABLES
         WHERE TABLE_SCHEMA = ?
-          AND TABLE_NAME IN ('candidates', 'resumes')`,
+          AND TABLE_NAME IN ('candidates', 'resumes', 'audit_log', 'audit_chain_head')`,
       [config.db.database]
     );
 
     const found = tables.map((t) => t.TABLE_NAME);
-    const missing = ['candidates', 'resumes'].filter((t) => !found.includes(t));
+    const missing = REQUIRED.filter((t) => !found.includes(t));
     if (missing.length > 0) {
       throw new Error(
         `Connected to MySQL, but these tables are missing: ${missing.join(', ')}. ` +
@@ -174,4 +295,13 @@ async function close() {
   await pool.end();
 }
 
-module.exports = { pool, query, withTransaction, verifyConnection, close };
+module.exports = {
+  pool,
+  query,
+  withTransaction,
+  verifyConnection,
+  verifyLeastPrivilegeGrants,
+  parseGrantLine,
+  expectedApplicationGrants,
+  close,
+};

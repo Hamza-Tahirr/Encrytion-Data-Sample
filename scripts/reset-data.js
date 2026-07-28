@@ -20,6 +20,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mysql = require('mysql2/promise');
 const config = require('../src/config');
+const { loadAdminCredentials } = require('./lib/admin-db');
 
 async function main() {
   if (!process.argv.includes('--yes')) {
@@ -29,11 +30,12 @@ async function main() {
     process.exit(1);
   }
 
+  const admin = loadAdminCredentials({ purpose: 'Database reset' });
   const connection = await mysql.createConnection({
     host: config.db.host,
     port: config.db.port,
-    user: config.db.user,
-    password: config.db.password,
+    user: admin.user,
+    password: admin.password,
     database: config.db.database,
   });
 

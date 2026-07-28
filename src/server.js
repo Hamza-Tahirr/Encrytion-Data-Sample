@@ -28,6 +28,7 @@ const submissionsRouter = require('./routes/submissions');
 const authRouter = require('./routes/auth');
 const auth = require('./auth');
 const mailer = require('./mailer');
+const audit = require('./audit');
 
 const app = express();
 
@@ -258,6 +259,18 @@ app.all(/^\/(admin|api\/admin)(\/.*)?$/, (req, res) => {
     `[security] ${new Date().toISOString()}  Blocked request to removed admin ` +
       `surface: ${req.method} ${req.originalUrl}  from ${req.ip}`
   );
+  /* Also recorded durably. A console warning scrolls away and dies with the
+   * process; somebody probing for /admin is exactly the kind of thing you want to
+   * still be able to see next week. The path is included because the specific
+   * path attempted tells you whether this was a scanner working through a
+   * wordlist or somebody who knew this application used to have an admin panel. */
+  audit.record(
+    audit.fromRequest(req, {
+      eventType: audit.EVENT.ADMIN_SURFACE_PROBED,
+      outcome: audit.OUTCOME.DENIED,
+      detail: { method: req.method, path: req.originalUrl.slice(0, 200) },
+    })
+  );
   // 404, not 403: 403 confirms something is there to find. 404 says nothing at
   // all, which is the correct answer about a thing that does not exist.
   res.status(404).json({
@@ -362,6 +375,31 @@ async function start() {
     console.log(`  database       : ${info.db}`);
     console.log(`  connected as   : ${info.user}`);
 
+    /* Refuse traffic when the durable audit history is already inconsistent.
+     *
+     * Checking only when an operator remembers to run `audit:verify` leaves a
+     * dangerous gap: a shortened/rewound chain could be accepted and then signed
+     * afresh by the next application append. Startup is the last safe point at
+     * which no new activity has been accepted yet, so a fatal verification result
+     * stops the process here.
+     */
+    const auditState = await audit.verifyChain();
+    if (!auditState.ok) {
+      const fatal = auditState.problems.filter((problem) => problem.severity !== 'warning');
+      const summary = fatal
+        .slice(0, 5)
+        .map((problem) => `[${problem.kind}] ${problem.detail}`)
+        .join('\n  ');
+      const err = new Error(
+        `Audit integrity verification failed; the server will not accept traffic.\n` +
+          `  ${summary}\n` +
+          `Run: npm run audit:verify`
+      );
+      err.code = 'AUDIT_INTEGRITY_FAILED';
+      throw err;
+    }
+    console.log(`  audit chain    : verified (${auditState.entries} entries)`);
+
     /* (c) Report the authentication state.
      *
      * Printed at startup, loudly, because a server that is running but that
@@ -376,7 +414,7 @@ async function start() {
      * degrading quietly. */
     mailer.assertSafeForEnvironment();
 
-    console.log(`  encryption     : AES-256-CBC, key loaded, 7 sub-keys derived`);
+    console.log(`  encryption     : AES-256-CBC, key loaded, separated sub-keys derived`);
     console.log(`  admin panel    : REMOVED - no web endpoint returns decrypted data`);
 
     const accounts = config.auth.allowedHashes.length;
@@ -432,7 +470,7 @@ async function start() {
             `\n` +
             `  Enter your address at /login and the six-digit code will be\n` +
             `  printed HERE, in this terminal, and appended to\n` +
-            `  logs/login-codes.log\n` +
+            `  logs/login-codes.enc (encrypted; ENCRYPTION_KEY required).\n` +
             `\n` +
             `  That is the development fallback. It refuses to run when\n` +
             `  NODE_ENV=production, because a code in a log file means anyone\n` +

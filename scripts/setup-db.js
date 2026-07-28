@@ -3,8 +3,8 @@
  * ---------------------------------------------------------------------------
  * Runs the .sql files in db/ against your MySQL server.
  *
- *   npm run db:setup                    -> creates the database, tables, view
- *   npm run db:setup -- --with-app-user -> also creates the restricted cv_app user
+ *   npm run db:setup        -> creates the database, tables, view and audit log
+ *   npm run db:app-user     -> separately creates/switches the restricted account
  *
  * You could equally paste the SQL into MySQL Workbench. This script exists so
  * that setting up is one repeatable command with clear error messages, which
@@ -17,6 +17,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const mysql = require('mysql2/promise');
 const config = require('../src/config');
+const { loadAdminCredentials } = require('./lib/admin-db');
 
 const DB_DIR = path.join(config.projectRoot, 'db');
 
@@ -52,12 +53,28 @@ async function runSqlFile(connection, filename) {
 }
 
 async function main() {
-  // `--with-app-user` after the `--` in the npm command lands in process.argv.
-  const withAppUser = process.argv.includes('--with-app-user');
+  const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(
+      '\nCreate/update the database schema with the account in .env.admin.\n\n' +
+        '  npm run db:setup\n\n' +
+        'The restricted web account is a separate, verified step:\n' +
+        '  npm run db:app-user\n'
+    );
+    return;
+  }
+  if (args.length > 0) {
+    throw new Error(
+      `Unknown option "${args[0]}". db:setup no longer accepts --with-app-user; ` +
+        'run db:app-user separately.'
+    );
+  }
+
+  const admin = loadAdminCredentials({ purpose: 'Database setup' });
 
   console.log('--- CV Collector: database setup ---');
   console.log(`  host     : ${config.db.host}:${config.db.port}`);
-  console.log(`  user     : ${config.db.user}`);
+  console.log(`  user     : ${admin.user} (CLI admin from ${admin.source})`);
   console.log(`  database : ${config.db.database}`);
 
   let connection;
@@ -71,8 +88,8 @@ async function main() {
     connection = await mysql.createConnection({
       host: config.db.host,
       port: config.db.port,
-      user: config.db.user,
-      password: config.db.password,
+      user: admin.user,
+      password: admin.password,
       multipleStatements: true,
       connectTimeout: 10_000,
     });
@@ -81,17 +98,14 @@ async function main() {
 
     await runSqlFile(connection, '01_schema.sql');
 
-    if (withAppUser) {
-      await runSqlFile(connection, '02_least_privilege_user.sql');
-    } else {
-      console.log(
-        '\n(Skipped the restricted cv_app user. To create it:\n' +
-          '   npm run db:setup -- --with-app-user )'
-      );
-    }
+    /* The audit log runs after 01 because it lives inside the database 01
+     * creates. The restricted account is deliberately handled by db:app-user:
+     * account creation, random passwords and exact grant verification do not
+     * belong in a static SQL file. */
+    await runSqlFile(connection, '05_audit_log.sql');
 
     console.log('\n=== Setup finished successfully. ===');
-    console.log('Next:  npm start\n');
+    console.log('Next:  npm run db:app-user\n');
   } catch (err) {
     console.error('\n*** SETUP FAILED ***\n');
 
@@ -101,12 +115,12 @@ async function main() {
       console.error('  - Is the MySQL service running? Check services.msc for MySQL80.');
       console.error('  - Is the port correct? This machine uses 3307, not 3306.');
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
-      console.error(`MySQL refused the login for "${config.db.user}".`);
-      console.error('  Check DB_USER and DB_PASSWORD in .env.');
+      console.error(`MySQL refused the admin login for "${admin.user}".`);
+      console.error('  Check DB_ADMIN_USER and DB_ADMIN_PASSWORD in .env.admin.');
     } else if (err.code === 'ER_DBACCESS_DENIED_ERROR' || err.code === 'ER_SPECIFIC_ACCESS_DENIED_ERROR') {
-      console.error(`"${config.db.user}" lacks permission for this operation.`);
-      console.error('  Creating databases/tables needs CREATE. Creating users needs CREATE USER.');
-      console.error('  Run the schema as an admin user (HamzaTahir), not as cv_app.');
+      console.error(`"${admin.user}" lacks permission for this operation.`);
+      console.error('  Creating databases/tables needs CREATE and ALTER privileges.');
+      console.error('  Put a real administrator in .env.admin, never in .env.');
     } else {
       console.error(`${err.code || 'Error'}: ${err.message}`);
     }
@@ -117,4 +131,7 @@ async function main() {
   }
 }
 
-main();
+main().catch((err) => {
+  console.error(`\n*** SETUP FAILED ***\n\n${err.message}\n`);
+  process.exitCode = 1;
+});

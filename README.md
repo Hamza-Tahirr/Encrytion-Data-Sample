@@ -1,410 +1,445 @@
-# CV / Resume Collector - AES-256 at rest, email-code login, no admin panel
+# CV / Resume Collector
 
-A private CV intake tool. You sign in with a six-digit code emailed to you, enter a
-candidate's name and email, attach their CV - and everything is **encrypted with
-AES-256** before it is stored: the personal data as ciphertext in MySQL, the CV
-file as an encrypted blob on disk.
+A private CV intake application built with Node.js, Express 5 and MySQL 8. An
+authorised operator signs in with a six-digit email code, enters a candidate's
+details and uploads a CV.
 
-**Node.js + Express 5 + MySQL 8 + AES-256-CBC.** No build step, no frontend
-framework, no third-party crypto library.
+Personal fields and CV bytes are encrypted before storage. The web application
+uses a narrowly restricted MySQL account, security-relevant activity is written
+to an encrypted tamper-evident audit chain, and backups are authenticated
+encrypted `.cvbak` archives.
+
+There is no admin panel and no web endpoint returns decrypted candidate data.
+Decryption is available only through local tools that require the master key.
 
 ## Documentation
 
-| Document | What it covers |
+| Document | Purpose |
 |---|---|
-| **[ENCRYPTION.md](ENCRYPTION.md)** | **The technical deep-dive.** Every cryptographic decision, why it was made, and an honest threat model — including a ranked table of how someone would actually get the data, and what is explicitly *not* protected |
-| [SETUP-EMAIL-LOGIN.md](SETUP-EMAIL-LOGIN.md) | How the email-code login works, what actually protects a six-digit code, and how to send real email. **Optional** — login already works without any setup |
-| [docs/CV-Collector-Guide.docx](docs/CV-Collector-Guide.docx) | 14 chapters for a reader new to databases — tables and keys from zero, the schema, setup, testing, troubleshooting, deployment. Chapter 5 is the encryption walkthrough |
-| [db/01_schema.sql](db/01_schema.sql) | The schema, commented line by line, including why every column is the type and size it is |
-| [db/03_decrypt_at_db_level.sql](db/03_decrypt_at_db_level.sql) | Decrypting with plain SQL in MySQL Workbench, with all four traps documented |
+| [ENCRYPTION.md](ENCRYPTION.md) | Cryptographic design, audit chain, backup format and honest threat model |
+| [SETUP-EMAIL-LOGIN.md](SETUP-EMAIL-LOGIN.md) | Email-code login, encrypted development fallback and SMTP setup |
+| [docs/CV-Collector-Guide.docx](docs/CV-Collector-Guide.docx) | Illustrated setup and operating guide |
+| [db/01_schema.sql](db/01_schema.sql) | Candidate and resume schema |
+| [db/05_audit_log.sql](db/05_audit_log.sql) | Audit log and signed database head schema |
+| [db/03_decrypt_at_db_level.sql](db/03_decrypt_at_db_level.sql) | Optional MySQL-side field decryption examples |
 
----
+## Security boundaries at a glance
 
-## Three deliberate design decisions
+- `.env` contains only the restricted web account credentials and the
+  application settings. The web process never loads elevated MySQL credentials.
+- `.env.admin` contains the administrator credentials used only by local CLI
+  operations that genuinely need schema, restore, reset or test privileges.
+- At startup, the server compares `SHOW GRANTS` with an exact allowlist. It
+  refuses to listen if the account has a wildcard, role, `GRANT OPTION`, extra
+  privilege or missing required privilege.
+- The application account cannot `DELETE`, `TRUNCATE`, `DROP`, `ALTER`, `CREATE`,
+  grant privileges or read MySQL system accounts.
+- Personal fields, original filenames, uploaded file contents, audit actors,
+  client IPs, user agents and audit details are encrypted and authenticated.
+- Login and accepted submission paths fail closed when their required audit
+  record cannot be made durable.
+- The server verifies the audit chain and signed heads before accepting traffic.
+  On a pristine log no external head exists yet; that specific genesis condition
+  is a warning until the first audited event creates it.
+- Backups include the four application tables, encrypted uploads and, once the
+  chain has an entry, the signed external audit head in one authenticated
+  encrypted v2 container.
 
-**1. The entire application is behind a login.** Not just an admin area - the CV
-form too. An anonymous visitor can reach exactly two things: the login page and
-`/api/health`. Nothing else, including the form itself.
+These controls constrain the running application and a database-only reader.
+They do not make a MySQL administrator or operating-system administrator unable
+to destroy data. See [Honest threat model](#honest-threat-model).
 
-**2. There is no admin panel.** There used to be one - a dashboard listing every
-candidate, decrypting their details, serving CV downloads and exporting a CSV. It
-has been **deleted**: routes, HTML, CSS and JavaScript. Not protected, deleted.
-A route that exists can be reached by a middleware mistake or a careless refactor;
-code that does not exist cannot. The test suite asserts 404 on every shape of admin
-URL so the removal cannot be quietly undone.
+## Requirements
 
-**3. No web endpoint anywhere returns decrypted data.** That follows from (2), and
-it removed the largest exfiltration surface in the application - the CSV export
-decrypted every candidate in one request. Reading now happens through local tools
-that need the encryption key and expose no network surface.
+- Node.js 18 or newer
+- MySQL 8
+- `mysqldump` on `PATH` is preferred for backup creation; a consistent in-Node
+  literal-row fallback is built in when the binary is unavailable
 
-```bash
-npm run db:show                      # decrypted rows, with integrity status
-npm run db:raw                       # the ciphertext MySQL actually stores
-npm run decrypt-file -- --list       # stored CVs
-npm run decrypt-file -- <filename>   # recover one CV to a normal file
-```
-
-Plus [`db/03_decrypt_at_db_level.sql`](db/03_decrypt_at_db_level.sql) and the
-one-line stored procedures in [`db/04_decrypt_helpers.sql`](db/04_decrypt_helpers.sql)
-for MySQL Workbench.
-
----
+This project defaults to MySQL port `3307`. If your server uses the usual `3306`,
+change `DB_PORT` in `.env`.
 
 ## Quick start
 
-```bash
-npm install
-npm run keygen                          # generate an encryption key -> paste into .env
-npm run authorize -- you@example.com    # authorise your email address
-npm run db:setup -- --with-app-user     # create database, tables, view, restricted user
-npm start                               # http://localhost:3000
-```
+1. Install dependencies and create the two private configuration files:
 
-**That is all - no email provider needed to start.** With no SMTP configured the
-six-digit login code is printed in the terminal running `npm start`, so you can use
-the whole application immediately. To send real email later, see
-**[SETUP-EMAIL-LOGIN.md](SETUP-EMAIL-LOGIN.md)**.
+   ```powershell
+   npm install
+   Copy-Item .env.example .env
+   Copy-Item .env.admin.example .env.admin
+   ```
 
-| URL | Who can reach it |
+2. Put the MySQL administrator username and password in `.env.admin`. Do not put
+   them in `.env`.
+
+3. Generate a new 256-bit master key:
+
+   ```powershell
+   npm run keygen
+   ```
+
+   Copy the printed `ENCRYPTION_KEY=...` line into `.env`. Store a second copy of
+   the key separately from both this machine and the backups. Never paste the key
+   into source control, tickets or chat.
+
+4. Review the remaining settings in `.env`, especially `DB_HOST`, `DB_PORT`,
+   `DB_NAME` and `UPLOAD_DIR`, then create the schema:
+
+   ```powershell
+   npm run db:setup
+   ```
+
+5. Create or re-tighten the restricted application account:
+
+   ```powershell
+   npm run db:app-user
+   npm run db:app-user -- --check
+   ```
+
+   The first command generates a random `cv_app` password, applies the exact
+   grants, keeps the administrator pair in `.env.admin`, and atomically updates
+   `.env`. It never prints either password. The second command is read-only.
+
+6. Generate an allowlist hash:
+
+   ```powershell
+   npm run authorize -- you@example.com
+   ```
+
+   Put the printed `AUTHORIZED_USERS=...` line in `.env`. That setting contains
+   only the HMAC, not the address. The optional `TEST_ALLOWED_EMAIL` convenience
+   is different: it is plaintext, so leave it blank in deployed configuration.
+
+7. Verify the new audit state and start the server:
+
+   ```powershell
+   npm run audit:verify
+   npm start
+   ```
+
+   Open <http://localhost:3000/>. In development, if SMTP is blank, the login
+   code appears in the server console and is also written to the encrypted file
+   `logs/login-codes.enc`.
+
+## Exact database permissions
+
+`npm run db:app-user` removes old privileges and roles before granting this exact
+set to `'cv_app'@'localhost'`:
+
+| Scope | Allowed |
 |---|---|
-| `http://localhost:3000/` | **Signed in only.** Redirects to `/login` otherwise. |
-| `http://localhost:3000/login` | Anyone - it is the way in |
-| `http://localhost:3000/api/health` | Anyone. Monitoring needs it; it exposes nobody. |
-| `/admin`, `/api/admin/*` | **Nobody. 404. It does not exist.** |
+| `*.*` | `USAGE` only |
+| `cv_collector.candidates` | `SELECT`, `INSERT`, `UPDATE` |
+| `cv_collector.resumes` | `SELECT`, `INSERT` |
+| `cv_collector.audit_log` | `SELECT`, `INSERT` |
+| `cv_collector.audit_chain_head` | `SELECT`, `UPDATE` |
+| `cv_collector.v_candidate_submissions` | `SELECT` |
 
-## ⚠️ Three things specific to this machine
+The database name comes from `DB_NAME`; `cv_collector` is the default.
 
-1. **MySQL runs on port 3307**, not the default 3306. Every tutorial says 3306
-   and will fail with error 10061.
-2. **The MySQL user is `HamzaTahir`** - one word, no space.
-3. **`ENCRYPTION_KEY` in `.env` is not recoverable if lost.** Every encrypted row
-   and every stored CV becomes permanently unreadable. Keep an offline copy,
-   stored separately from your database backups.
+The candidate update permission is intentional: a returning candidate's current
+name can be refreshed. Resume rows and audit entries are append-only for the app.
+The application can advance the single audit head row, but cannot insert, delete
+or recreate it.
 
----
+No `DELETE` means the app cannot remove rows. No `DROP` means it cannot run
+`TRUNCATE TABLE` in MySQL or drop a table/database. No `ALTER`, `CREATE`, `FILE`,
+global privilege, role or `GRANT OPTION` is accepted. The server repeats this
+exact check at every startup, so accidentally putting an administrator in
+`DB_USER` makes startup fail instead of silently widening the blast radius.
 
-## Login: a six-digit code by email
+## Login and audit behavior
 
-Type your address, a code arrives, type it in. There is **no password** - nothing
-to phish, nothing reused from another breach, nothing for us to store and get
-wrong. The credential lives for ten minutes and works once.
+The login flow uses a one-time six-digit code:
 
-Access is limited to specific email addresses, and **those addresses are not
-stored anywhere in plaintext**. `.env` holds a keyed HMAC of each one, so reading
-the config, the repository, or the whole disk tells you nothing about who is
-allowed in.
+- ten-minute default lifetime;
+- five attempts, with the challenge destroyed on the last failure;
+- per-address resend cooldown and per-IP request limit;
+- code stored only as a keyed HMAC in memory;
+- challenge bound to the requesting browser with a signed `httpOnly` cookie;
+- authorisation re-checked before session issuance and on every later request;
+- identical public response for authorised and unauthorised addresses.
 
-```bash
-npm run authorize -- someone@example.com          # generate an allowlist entry
-npm run authorize -- --check someone@example.com  # is this address allowed?
-npm run authorize -- --list                       # how many entries exist
+Audit entries encrypt the actor, IP address, user agent and detail object. Event
+type, outcome, timestamp and a random session identifier remain visible so the
+log can be filtered and grouped without decrypting every row.
+
+Each entry has its own MAC and a keyed chain hash covering the previous entry.
+The database head and `logs/audit-head.json` are also MACed. Together they detect
+edited rows, missing/reordered entries, sequence gaps and deletion from the end
+of the chain.
+
+Required authentication events are persisted before a challenge or session is
+returned. A successful submission writes its business rows and audit entry in
+the same database transaction, then advances the external signed head before a
+normal success response. If required audit persistence is unavailable, the
+operation does not claim unaudited success. Logout still clears the browser
+cookie even if recording the logout fails.
+
+Useful commands:
+
+```powershell
+npm run audit:verify
+npm run audit:show
+npm run audit:show -- --actor you@example.com --since 2026-07-01 --sessions
 ```
 
-`--list` cannot show the addresses - the hash is one-way, which is the point.
+`audit:show` decrypts personal audit fields, so protect its terminal output.
+`audit:verify` is read-only and exits non-zero if verification fails or cannot be
+completed.
 
-### Why an HMAC and not a plain SHA-256
+## Encryption design
 
-A work email is guessable. Given `sha256(...)` in a config file and knowledge of
-the domain, an attacker generates hashes for `firstname.lastname@company.com` and
-a few hundred obvious variants and matches in under a second - the same reason
-unsalted password hashes fail. The HMAC mixes in a key, so without
-`ENCRYPTION_KEY` not even one candidate hash can be computed.
+The master `ENCRYPTION_KEY` is 32 random bytes. HKDF-SHA256 derives eleven
+independent 256-bit subkeys:
 
-### What actually protects a six-digit code
+1. field and file encryption;
+2. candidate email blind index;
+3. row and file integrity MAC;
+4. content fingerprint;
+5. session signing;
+6. login allowlist HMAC;
+7. one-time-code HMAC;
+8. audit actor blind index;
+9. audit chain and signed heads;
+10. backup encryption;
+11. backup authentication.
 
-Not its secrecy - a million possibilities can be exhausted in under a second.
-**Three limits** do the work:
+Candidate fields and files use AES-256-CBC with a fresh random IV, followed by
+HMAC-SHA256 (encrypt-then-MAC). CBC is used because MySQL can interoperate with
+it for optional local inspection; raw MySQL decryption does not verify the MAC.
 
-```
-1,000,000 codes / 5 attempts each   =  200,000 codes needed
-at 5 code requests per 15 minutes   =  600,000 minutes
-                                    =  about 1.1 YEARS of continuous attack
-```
+The email blind index is a keyed HMAC over a normalized address. It restores
+exact lookup and uniqueness without storing the address in plaintext, but it
+necessarily leaks equality. File fingerprints are also keyed so a stolen
+database cannot be tested against guessed files without the key.
 
-On the fifth wrong guess the code is **destroyed**, not merely rejected. Codes
-live ten minutes, work once, and requesting a new one invalidates the old. Loosen
-any of the three and that sum collapses - drop the attempt cap alone and it
-becomes seconds.
+For the full byte formats and rationale, see [ENCRYPTION.md](ENCRYPTION.md).
 
-The code is never stored in plaintext, only a keyed HMAC of it bound to the email
-address. It is also bound to the browser that asked, via a signed `httpOnly`
-challenge cookie.
+## Read data locally
 
-**The response never reveals whether an address is authorised** - identical
-message either way, and the email send is deliberately not awaited so the timing
-matches too. Otherwise the login form would be an oracle for the allowlist, and
-storing only a hash of the address would have bought nothing.
-
-Sessions are HMAC-signed tokens in an **httpOnly** cookie, so JavaScript cannot
-read them and an XSS bug cannot steal one. `SameSite=Strict` means no cross-site
-request carries them at all; `requireSameOrigin` is a second, independent layer.
-
-**Revocation is immediate.** The allowlist is re-checked on *every request*, not
-just at login, so removing an entry locks that person out within one request.
-Incrementing `SESSION_EPOCH` invalidates every session at once.
-
-### ⚠️ Rotating the encryption key breaks the allowlist
-
-The authorisation hashes are keyed from `ENCRYPTION_KEY`. Rotate that key and every
-entry in `AUTHORIZED_USERS` stops matching - `npm run key:rotate` cannot fix it,
-because it has no way of knowing which addresses the hashes came from. The symptom
-is unmistakable: nobody can sign in, and every attempt logs `LOGIN DENIED` for an
-address that used to work. Re-run `npm run authorize --` for each person.
-
----
-
-## See the encryption for yourself
-
-```bash
-npm run db:raw     # the ciphertext MySQL actually stores - what a thief gets
-npm run db:show    # the same rows, decrypted, with an integrity column
+```powershell
+npm run db:raw
+npm run db:show
+npm run decrypt-file -- --list
+npm run decrypt-file -- <stored-filename>
 ```
 
-Run them back to back. The only difference between the two outputs is possession
-of one 32-byte key.
+- `db:raw` displays the ciphertext and metadata MySQL stores.
+- `db:show` decrypts candidate data and checks integrity locally.
+- `decrypt-file` verifies and recovers an encrypted CV locally.
 
-## Decrypting at the database level
+These tools load `ENCRYPTION_KEY`. Their output may contain personal data.
 
-```bash
-npm run keygen -- --show    # prints the AES key + example SQL
+For occasional MySQL Workbench inspection:
+
+```powershell
+npm run keygen -- --show
 ```
 
-Then in MySQL Workbench:
+This prints the field-encryption subkey for the current `.env` key, not a new
+master key. Treat it as a secret. MySQL query logs and `PROCESSLIST` can expose a
+key pasted into SQL, and `AES_DECRYPT()` cannot authenticate the row.
 
-```sql
-SET @key = UNHEX('<the 64 hex characters that printed>');
-SET block_encryption_mode = 'aes-256-cbc';   -- WITHOUT THIS YOU GET NULL
+## Encrypted backup and safe restore
 
-SELECT id,
-       CAST(AES_DECRYPT(first_name_ct, @key, first_name_iv)
-            AS CHAR CHARACTER SET utf8mb4) AS first_name,
-       CAST(AES_DECRYPT(email_ct, @key, email_iv)
-            AS CHAR CHARACTER SET utf8mb4) AS email
-  FROM candidates;
+Create a backup:
+
+```powershell
+npm run audit:verify
+npm run db:backup
+# or:
+npm run db:backup -- --out D:\secure-backups\cv-collector-2026-07-28.cvbak
 ```
 
-Or one line, via a stored procedure ([`db/04_decrypt_helpers.sql`](db/04_decrypt_helpers.sql)):
+The writer produces a new `.cvbak` and never overwrites an existing archive. A
+v2 archive contains:
 
-```sql
-CALL cv_collector.sp_candidates('<your 64 hex chars>');
+- literal-row dumps of `candidates`, `resumes`, `audit_log` and
+  `audit_chain_head`;
+- every encrypted upload referenced by the database;
+- the signed external audit head;
+- a strict manifest with counts, sizes and hashes.
+
+The whole compressed container is encrypted with the backup-only AES key and
+authenticated with the backup-only HMAC key. Manifest/source metadata is hidden.
+The outer magic/version, archive byte length, filesystem timestamps and any
+timestamp in the chosen filename remain visible.
+
+Inspect an archive without changing anything:
+
+```powershell
+npm run db:restore -- --file backups\name.cvbak
 ```
 
-**Four traps**, all documented in [`db/03_decrypt_at_db_level.sql`](db/03_decrypt_at_db_level.sql):
-forgetting `SET block_encryption_mode` (MySQL defaults to `aes-128-ecb`, which
-ignores the IV); forgetting `UNHEX` (MySQL silently folds a 64-byte key down to
-32); forgetting `CHARACTER SET utf8mb4` (non-English names return as mojibake); and
-expecting integrity checking (`AES_DECRYPT` cannot verify our HMAC, so SQL results
-are unauthenticated).
+This is the default mode. It authenticates, decrypts, parses and validates the
+manifest, table rows, row/file MACs, audit chain, heads and upload relationships.
 
----
+Apply a restore only after stopping every process/replica that can write this
+database or uploads directory:
+
+```powershell
+npm run db:restore -- --file backups\name.cvbak --apply
+```
+
+The restore never executes the dump as SQL. It accepts only the expected literal
+rows, validates them, and inserts values with prepared statements into the four
+known tables. Existing views and procedures remain sourced from `db/*.sql`.
+`--force` is additionally required before a different existing upload can be
+replaced:
+
+```powershell
+npm run db:restore -- --file backups\name.cvbak --apply --force
+```
+
+The tool probes the configured loopback HTTP port as a safety check, but it
+cannot discover a writer on another port, host or replica. Database replacement
+is transactional; the combined database/filesystem publication is not one
+cross-system atomic transaction. Files are staged first and the signed head is
+published last, and a failed publication is reported for a safe rerun/recovery.
+
+After creating a backup, perform the read-only inspection and a disposable
+round-trip test, then copy the archive off-device. Keep the current master key in
+a separate security boundary; an archive without its key is intentionally
+unrecoverable.
+
+## Key rotation is intentionally disabled
+
+Do not replace `ENCRYPTION_KEY` and do not use an old `--new-key` invocation.
+
+```powershell
+npm run key:rotate -- --help
+```
+
+Every non-help rotation invocation fails closed before configuration, database
+or filesystem modules are loaded. A safe rotation must migrate fields, files,
+MACs, fingerprints, audit actors and indexes, the complete audit chain and both
+heads, allowlist hashes, pending codes, sessions, the encrypted development log
+and backup compatibility as one recoverable offline cutover. The old partial
+rotator did not cover that complete set, so it was removed.
 
 ## Commands
 
-| Command | Does |
+| Command | Purpose |
 |---|---|
-| `npm start` / `npm run dev` | Run the server (dev = auto-restart) |
-| `npm run keygen` | Generate a new 256-bit master key |
-| `npm run keygen -- --show` | Print the AES key for MySQL, with example SQL |
-| `npm run authorize -- <email>` | Add an address to the login allowlist |
-| `npm run authorize -- --check <email>` | Is this address authorised? |
-| `npm run key:rotate -- --new-key <hex> --yes` | Re-encrypt everything under a new key |
-| `npm run db:setup -- --with-app-user` | Create schema + restricted `cv_app` user |
-| `npm run db:migrate-encrypt -- --yes` | Convert an existing **plaintext** database |
-| `npm run db:show` | All data, **decrypted**, with integrity status |
-| `npm run db:raw` | The **ciphertext** MySQL really stores |
-| `npm run db:check` | Structure, indexes, foreign keys, encryption columns |
-| `npm run db:seed` | Post sample submissions through the real API |
-| `npm run db:reset -- --yes` | Delete all data and files (keeps the schema) |
-| `npm run decrypt-file -- --list` | List stored files with their real names |
-| `npm run decrypt-file -- --all ./out` | Recover every CV to normal files |
-| `npm run fixtures` | Regenerate sample test files |
-| `npm run test:auth` | Run the 60 authentication tests |
-| `npm run test:e2e` | Run the 92 end-to-end tests |
+| `npm start` | Verify DB grants/audit state and run the server |
+| `npm run dev` | Run with Node watch mode |
+| `npm run keygen` | Generate a new master key for a new installation |
+| `npm run keygen -- --show` | Print the current field-decryption subkey for MySQL |
+| `npm run key:rotate -- --help` | Explain the disabled rotation safety gate |
+| `npm run authorize -- <email>` | Generate an allowlist HMAC |
+| `npm run authorize -- --check <email>` | Check a specific address |
+| `npm run db:setup` | Create/update schema using `.env.admin` |
+| `npm run db:app-user` | Create/re-tighten `cv_app` and split credentials |
+| `npm run db:app-user -- --check` | Verify exact app grants without changes |
+| `npm run db:backup` | Create an encrypted authenticated `.cvbak` |
+| `npm run db:restore -- --file <archive>` | Validate a backup, read-only |
+| `npm run db:restore -- --file <archive> --apply` | Restore while server is stopped |
+| `npm run audit:verify` | Verify audit rows/chain/heads and reconcile audited submission references |
+| `npm run audit:show` | Read decrypted audit entries locally |
+| `npm run db:raw` / `npm run db:show` | Compare stored ciphertext with verified plaintext |
+| `npm run decrypt-file -- --list` | List encrypted CVs |
+| `npm run mail:test` | Send a test message through configured SMTP |
 
-## Testing
+Commands such as schema setup, reset and restore load elevated credentials only
+through the CLI-only helper for `.env.admin`. Code under `src/` does not import
+that helper.
 
-```bash
-# Terminal 1 - the suite requests several codes quickly, so relax the limits
-$env:RATE_LIMIT_MAX=500
-$env:OTP_MAX_REQUESTS_PER_WINDOW=500
-$env:OTP_RESEND_COOLDOWN_SECONDS=1
-npm start
+## Tests
 
-# Terminal 2
-npm run test:e2e
-npm run test:auth      # needs no server and no email provider
+Recommended checks:
+
+```powershell
+npm run test:auth
+npm run test:backup-format
+npm run test:security
+npm run test:rotation
+npm run test:restore
+npm run test:permissions
+npm run test:backup-roundtrip -- --file backups\name.cvbak
+npm run test:e2e:isolated
 ```
 
-**152 tests passing** - 92 end-to-end + 60 authentication. Real server, real
-MySQL, real files, real login flow; nothing mocked.
+- Auth, format, security, rotation and restore parser suites are non-mutating.
+- `test:permissions` probes the live restricted account. Its allowed write
+  checks run in a transaction and roll back; forbidden operations must be denied.
+- `test:backup-roundtrip` restores into a cryptographically named disposable
+  local database and temporary filesystem, compares every row/file/head, verifies
+  the audit chain, then removes only those validated disposable targets.
+- `test:e2e:isolated` copies the project to a temporary directory and creates a
+  random disposable local database and least-privilege account before running
+  the HTTP suite plus a 48-request audit-concurrency probe. It excludes the real
+  `.env`, uploads, logs and backups. In the disposable copy it omits the legacy
+  admin-only cascade-delete fixture because that fixture intentionally deletes
+  a row referenced by the audit log; production auth/submission coverage and
+  final audit reconciliation remain enabled.
 
+The underlying `npm run test:e2e` suite expects an already running server and has
+database cleanup behavior. Prefer the isolated wrapper for routine verification.
+
+## Plaintext artifact cleanup
+
+Known legacy plaintext backup artifacts and the former plaintext login-code log
+were removed after an encrypted archive passed a full disposable restore. New
+backup output is `.cvbak`, and the development login-code disk fallback is
+`logs/login-codes.enc`.
+
+Ordinary file deletion is not a promise of secure erasure. SSD wear leveling,
+filesystem snapshots, backups, antivirus quarantine and free-space remnants may
+retain old bytes. If forensic non-recovery is required, use storage-level
+sanitization appropriate to the device and check every external copy.
+
+## Honest threat model
+
+| Attacker/capability | What the design provides | What it cannot provide |
+|---|---|---|
+| Stolen DB copy or DB read-only user without key | Candidate fields, filenames, CV bytes and audit details remain unreadable; MACs detect changes | Metadata such as IDs, timestamps, types, sizes and equality relationships remains visible |
+| Stolen `cv_app` DB password | Exact grants allow only the operations the application needs; no delete, truncate or DDL | The attacker can perform the granted reads/inserts and update candidate rows/audit head |
+| MySQL administrator/root without key | Cannot derive plaintext or valid HMACs from database contents alone; external signed head exposes concealed tail deletion | Can delete, truncate, drop or corrupt ciphertext and can destroy the database |
+| Filesystem/application host or key holder | This is the trusted decryption boundary | Can read `.env`, decrypt personal data and backups, and forge cryptographic records; an OS administrator can also delete files |
+| Mailbox or live development-console observer | No additional protection | Can obtain a valid login code |
+
+Encryption cannot stop deletion: `DELETE`, `TRUNCATE` and disk removal do not
+need to decrypt a byte. The application account is prevented from performing
+those operations. A database administrator is not. For administrator-level
+destruction, the design provides detection and recovery: the keyed audit chain,
+an external signed checkpoint and a verified encrypted backup.
+
+Those witnesses only help if they are outside the attacker's control. Copy
+verified backups and audit-head evidence off-device or to immutable storage, and
+store the key separately. A key beside the archive defeats separation; losing
+the only key makes the archive unrecoverable.
+
+## Deployment checklist
+
+Before exposing the application beyond localhost:
+
+- terminate HTTPS and set `NODE_ENV=production`;
+- configure SMTP; production refuses the console fallback;
+- keep `.env`, `.env.admin`, backups, logs, uploads and decrypted output out of
+  source control;
+- move the master key to a managed secret/KMS boundary where practical;
+- restrict host and backup access independently;
+- schedule `npm run audit:verify` and alert on any non-zero exit;
+- make encrypted backups, run read-only and disposable restore tests, then copy
+  them off-device or to immutable storage;
+- keep the key separate from those backups;
+- add malware scanning and a documented retention/deletion policy for CVs;
+- test recovery periodically with a disposable target.
+
+## Source map
+
+```text
+src/crypto.js                 encryption, HMACs, indexes, key derivation
+src/auth.js                   OTP and session decisions
+src/audit.js                  encrypted audit append, heads and verification
+src/db.js                     pool plus startup grant enforcement
+src/mailer.js                 SMTP and encrypted development fallback
+src/routes/submissions.js     transactional candidate/resume/audit writes
+scripts/setup-app-user.js     exact grant provisioning and credential split
+scripts/db-backup.js          v2 encrypted backup writer
+scripts/db-restore.js         validated parameterized restore
+scripts/lib/backup-format.js  strict v2 container codec/manifest
+db/02_least_privilege_user.sql documented grant reference (not run by hand)
+db/05_audit_log.sql           append-only log and chain-head schema
 ```
-End-to-end (92)                          Authentication (60)
-1. Valid submissions ............  7     1. Code generation ..........  4
-2. Returning candidates .........  6     2. Issue and verify .........  9
-3. Text field validation ........  9     3. Code binding .............  3
-4. File validation (magic bytes)  12     4. Expiry and cooldown ......  5
-5. The login gate .............. 25     5. Codes hashed at rest .....  3
-6. The admin surface is gone ....  5     6. The email allowlist ......  7
-7. Delete and cascade ...........  2     7. Anti-enumeration .........  4
-8. Headers & edge cases .........  7     8. The challenge cookie .....  6
-9. Encryption at rest .......... 19     9. Session tokens ...........  6
-                                        10. Per-request validation ..  4
-                                        11. Cookie handling .........  5
-                                        12. Email delivery ..........  3
-```
-
-Section 5 walks the **real login flow over HTTP** - request a code, read it from
-the log, submit it, get a session - as well as proving the gate cannot be walked
-past. A gate you can only open by forging the key is not a gate anyone has proved
-works.
-
-**Section 5** also proves the gate is real, not decorative: `/index.html` cannot
-be fetched to walk past it, and an unauthenticated `POST /api/submissions` writes
-nothing.
-
-**Section 6** asserts every admin URL is 404 **even with a valid session**, that no
-admin file remains on disk, and that no source file mounts an admin router.
-
-**The auth suite** checks the parts that carry the security argument: codes are
-uniformly distributed with no modulo bias and keep their leading zeros; the
-attempt cap *destroys* the code rather than rejecting it; a code is single-use,
-bound to one address and one browser; an expired code is refused; the plaintext
-code appears nowhere in the store; an unauthorised address gets a byte-identical
-response; and a correct code for an unauthorised address still cannot sign in.
-
----
-
-## How the encryption works
-
-```
-Algorithm  :  AES-256-CBC
-Key        :  one master key in .env -> six HKDF sub-keys
-IV         :  16 random bytes, FRESH FOR EVERY VALUE
-Integrity  :  HMAC-SHA256 over (iv || ciphertext), encrypt-then-MAC
-Searchable :  HMAC-SHA256 blind index on email
-Library    :  node:crypto (OpenSSL). No npm crypto packages.
-```
-
-**Why CBC and not GCM?** GCM is the better mode, but MySQL's `AES_DECRYPT()`
-supports only ECB and CBC. Since decrypting from SQL was a requirement, CBC was
-the only interoperable choice. CBC has no integrity protection, so every row and
-file carries an HMAC that is verified on read.
-
-**Six sub-keys, one purpose each** (HKDF, RFC 5869): field encryption, blind
-index, row/file integrity, content fingerprint, session signing, login allowlist.
-Reusing one key across different algorithms is how subtle breaks happen. It also
-means the key handed out for SQL decryption can read field values but cannot forge
-a MAC, compute a blind index or sign a session.
-
-### The problem encrypting a column creates
-
-A fresh random IV means the same email produces different ciphertext every time.
-That instantly breaks **both** `UNIQUE (email)` and `WHERE email = ?` - the two
-things the "have we seen this person before?" logic depends on.
-
-The fix is a **blind index**: `HMAC-SHA256(key, lower(trim(email)))`, stored in
-its own column and indexed. Deterministic, so UNIQUE and exact lookup work again.
-Keyed, so a stolen database cannot be matched against a list of known addresses.
-It leaks equality - you can tell two rows share an email without knowing what it
-is - which is the unavoidable price of a searchable encrypted column.
-
-### What is encrypted
-
-| Encrypted | Not encrypted, deliberately |
-|---|---|
-| First name, last name | `stored_filename` (random, we generated it) |
-| Email address (+ blind index) | File extension, MIME type, sizes |
-| Original filename | Timestamps |
-| **The CV file contents** | Foreign keys and ids |
-
-Encrypt what identifies a person; leave what you need to operate on. Encrypting a
-size column buys no privacy and costs you every statistic.
-
-### File format on disk
-
-```
-[ 6 bytes magic "CVENC\x01" ][ 16 bytes IV ][ ciphertext ][ 32 byte HMAC ]
-```
-
-Self-contained on purpose: `uploads/` plus the key recovers everything even if the
-database is lost. Overhead is 55-70 bytes per file.
-
-### What encryption costs you
-
-| Operation | Now |
-|---|---|
-| Find by exact email | **Unchanged** - blind index, one indexed seek |
-| Substring search | **Impossible in SQL.** Decrypt and filter in code |
-| Sort by name | **Impossible in SQL** - would sort by random ciphertext |
-| `CONCAT` a full name | Moves to the application |
-| COUNT / SUM / GROUP BY on metadata | **Unchanged** |
-| JOIN between tables | **Unchanged** - matches on an unencrypted id |
-| Insert a row by hand in SQL | **No longer possible** - needs a valid MAC and blind index |
-
-None of this is an implementation flaw; it is the inherent shape of encrypted
-data. Anything claiming otherwise is either keeping a searchable derivative or not
-really encrypting.
-
----
-
-## Layout
-
-```
-db/          Encrypted schema, least-privilege user, DB-level decryption SQL,
-             one-line stored procedures, 18 inspection queries
-src/         crypto.js (ALL encryption), auth.js (ALL authentication),
-             otp.js (login codes), mailer.js (delivery + dev fallback),
-             server, config, db, validators, fileSignature, storage, routes/
-public/      CSS and JS only, plus login.html. No page containing data.
-private/     index.html - the CV form. NOT public; served only after login.
-uploads/     Encrypted CVs. Git-ignored, never served over HTTP at all.
-backups/     mysqldump output. Git-ignored - a pre-migration dump is PLAINTEXT.
-logs/        Login codes, when no SMTP is set. Git-ignored - readable = sign-in.
-scripts/     keygen, authorize-user, rotate-key, migrate-encrypt, decrypt-file,
-             show-raw, show-data, setup-db, check-db, reset-data, seed-demo,
-             make-fixtures, e2e-test, auth-test, make-guide
-docs/        The Word guide
-```
-
-Two files hold everything security-critical, so auditing means reading two files
-rather than tracing calls across ten:
-
-- [`src/crypto.js`](src/crypto.js) - every encryption operation
-- [`src/auth.js`](src/auth.js) - every authentication decision
-
-## Other security
-
-Uploads are validated by **magic bytes**, not by extension or the
-browser-supplied `Content-Type` - both trivially faked. A `.exe` renamed to
-`.pdf` is rejected, and so is a plain `.zip` renamed to `.docx` (which defeats
-code checking only the ZIP signature, since a DOCX *is* a ZIP).
-
-Also: prepared statements everywhere, `textContent` instead of `innerHTML` on
-every rendered value, strict CSP with no `unsafe-inline`, timing-safe comparisons,
-generated filenames, transactional writes, rate limiting, and uploads never served
-over HTTP at all.
-
-Chapters 9 and 10 of the guide cover all of it, plus an honest list of what is
-**not** protected.
-
----
-
-## Not ready for the public internet
-
-Add HTTPS (encryption at rest does nothing for data in transit, and the session
-cookie only gets its `Secure` flag when `NODE_ENV=production`), configure SMTP —
-**mandatory**, the console fallback refuses to start in production — move the key
-into a managed service (KMS / Key Vault / Vault) instead of `.env`, configure
-backups of the database **and** `uploads/` **and** the key separately, and add
-virus scanning. Chapter 13 of the guide has the full list.
-
-One honest limitation of email codes: **a code sent to an inbox is only as strong
-as that inbox.** If the mailbox is compromised, so is this. That is the trade-off
-of using email as the factor.
-
-**`.env` holds the database password, the encryption key, the SMTP password and
-the login allowlist.** It is git-ignored and must stay that way - committing it would make
-every encrypted row readable and let anyone add themselves to the allowlist. Check
-`git status` before every push.

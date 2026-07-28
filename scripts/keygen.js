@@ -83,10 +83,10 @@ function generateNewKey() {
   console.log(`${DIM}(base64 form, if you prefer it: ${base64})${RESET}\n`);
 
   console.log(`${DIM}32 random bytes from the OS entropy pool via crypto.randomBytes.`);
-  console.log(`Three sub-keys are derived from it with HKDF at startup:`);
-  console.log(`  field encryption -> AES-256-CBC`);
-  console.log(`  blind index      -> HMAC-SHA256, keeps email searchable`);
-  console.log(`  integrity        -> HMAC-SHA256, detects tampering${RESET}\n`);
+  console.log(`Eleven purpose-specific sub-keys are derived with HKDF at startup:`);
+  console.log(`  field/file encryption, blind index, row/file integrity, file fingerprint,`);
+  console.log(`  session signing, login allowlist, one-time codes, audit actor index,`);
+  console.log(`  audit chain, backup encryption, and backup authentication.${RESET}\n`);
 
   console.log(`${RED}${BOLD}!!! READ THIS BEFORE YOU DO ANYTHING ELSE !!!${RESET}\n`);
   console.log(
@@ -103,10 +103,11 @@ function generateNewKey() {
   console.log(`    in one place means one breach loses everything.\n`);
   console.log(`${YELLOW}${BOLD}And if you already have encrypted data:${RESET}`);
   console.log(`${YELLOW}Do NOT simply paste this over your existing ENCRYPTION_KEY. Existing rows`);
-  console.log(`were encrypted with the OLD key and would become unreadable. To change keys`);
-  console.log(`safely, every value has to be decrypted with the old key and re-encrypted`);
-  console.log(`with the new one:\n`);
-  console.log(`    npm run key:rotate${RESET}\n`);
+  console.log(`were encrypted with the OLD key and would become unreadable. Safe rotation`);
+  console.log(`must migrate every encrypted, MACed and indexed artefact plus its external`);
+  console.log(`checkpoint. This release deliberately refuses rotation until that complete,`);
+  console.log(`rollback-safe migration exists. See the prerequisites and recovery guide:\n`);
+  console.log(`    npm run key:rotate -- --help${RESET}\n`);
 }
 
 /* ===========================================================================
@@ -123,7 +124,8 @@ Usage:
   npm run keygen -- --show    Print the derived AES key for MySQL, with example SQL
 
 Related:
-  npm run key:rotate          Re-encrypt all data under a new key
+  npm run key:rotate -- --help
+                              Show the fail-closed rotation safety/recovery guide
 `);
 } else {
   generateNewKey();

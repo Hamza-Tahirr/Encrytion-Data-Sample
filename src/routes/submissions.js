@@ -16,7 +16,9 @@
  *        5d. Insert the resume row.
  *        5e. Encrypt the file and write it to disk, with fsync.
  *      COMMIT
- *   6. On ANY failure: roll back the database AND delete the file we wrote.
+ *   6. On a PRE-COMMIT failure: roll back and delete the unreferenced file.
+ *      On a POST-COMMIT checkpoint failure: return an error, but preserve the
+ *      now-referenced encrypted file and mark the error dataCommitted.
  *
  * WHY MEMORY STORAGE INSTEAD OF multer's diskStorage?
  *   diskStorage writes the file to disk BEFORE any of our code runs. Two problems,
@@ -55,6 +57,7 @@ const { validateSubmission } = require('../validators');
 const { inspectResume, ALLOWED_EXTENSIONS } = require('../fileSignature');
 const storage = require('../storage');
 const cryptoModule = require('../crypto');
+const audit = require('../audit');
 
 const router = express.Router();
 const keys = config.encryption.keys;
@@ -208,6 +211,10 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
   // Tracked outside the try block so the catch block can clean up a file that was
   // already written when a later step failed.
   let writtenFilename = null;
+  /* Becomes true only after withTransaction() confirms COMMIT. A later external
+   * checkpoint failure must surface to the caller, but it must never make cleanup
+   * delete the now-durable upload. */
+  let dataCommitted = false;
 
   try {
     /* --- STEP 1: validate the text fields --------------------------------
@@ -267,7 +274,13 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
     const plaintextSize = req.file.buffer.length;
 
     /* --- STEP 5: one atomic unit of work ------------------------------- */
-    const result = await withTransaction(async (conn) => {
+    /* Keep the transaction AND its post-commit signed checkpoint inside the
+     * same audit-writer boundary used by login events. The DB row lock alone
+     * ends at COMMIT; without this wider boundary a parallel login/probe could
+     * start while this request is still advancing logs/audit-head.json and see a
+     * harmless-but-fatal one-entry lag. */
+    const result = await audit.runSerializedWrite(async () => {
+      const committedResult = await withTransaction(async (conn) => {
       /* 5a. INSERT-OR-UPDATE the candidate, keyed on the BLIND INDEX.
        *
        * THIS IS THE PART ENCRYPTION CHANGES MOST. The unencrypted version keyed
@@ -360,11 +373,21 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
       if (duplicates.length > 0) {
         // Not an error - the candidate's data IS on file. We commit (the name
         // refresh from 5a is worth keeping) and skip writing a second copy.
+        const auditHead = await audit.append(conn, {
+          eventType: audit.EVENT.SUBMISSION_DUPLICATE,
+          outcome: audit.OUTCOME.OK,
+          actor: req.user && req.user.email,
+          sessionId: (req.user && req.user.jti) || null,
+          ip: req.ip,
+          userAgent: req.get('user-agent'),
+          detail: { candidateId, existingResumeId: duplicates[0].id },
+        });
         return {
           status: 'duplicate',
           candidateId,
           isReturningCandidate,
           existingResume: duplicates[0],
+          auditHead,
         };
       }
 
@@ -414,14 +437,73 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
         ]
       );
 
+      /* 5f. THE AUDIT ENTRY, inside the same transaction.
+       *
+       * Login operations are strict too, through audit.recordRequired(). Here the
+       * database portion is even stronger because the business rows and audit row
+       * share this exact transaction.
+       *
+       * Here the append shares the submission's transaction, so it is FAIL CLOSED:
+       * if the entry cannot be written, the INSERTs roll back with it and the
+       * submission does not happen. A stored CV with no record of who stored it
+       * would be a gap in exactly the evidence this table exists to provide, and
+       * the transaction gives us that guarantee for free.
+       *
+       * It also takes the chain head's lock, which serialises concurrent
+       * submissions at this point. At this application's volume that costs nothing
+       * measurable, and it is what stops two simultaneous appends forking the chain.
+       *
+       * ACTOR IS THE SIGNED-IN OPERATOR, not the candidate. The question the log
+       * has to answer is "who did this", and the candidate's own details are
+       * already in `candidates`. Copying the candidate's email in here as well
+       * would spread the same personal data across another table for no gain -
+       * candidateId links the two whenever the link is actually needed. */
+      const auditHead = await audit.append(conn, {
+        eventType: audit.EVENT.SUBMISSION_CREATED,
+        outcome: audit.OUTCOME.OK,
+        actor: req.user && req.user.email,
+        sessionId: (req.user && req.user.jti) || null,
+        ip: req.ip,
+        userAgent: req.get('user-agent'),
+        detail: {
+          candidateId,
+          resumeId: resumeResult.insertId,
+          isReturningCandidate,
+          fileType: inspection.label,
+          fileSizeBytes: plaintextSize,
+          encryptedSizeBytes: written.encryptedSize,
+        },
+      });
+
       return {
         status: 'created',
         candidateId,
         resumeId: resumeResult.insertId,
         isReturningCandidate,
         encryptedSize: written.encryptedSize,
+        auditHead,
       };
       // withTransaction COMMITs here. Only now is any of it permanent.
+      });
+
+      dataCommitted = true;
+
+      /* The out-of-database copy of the chain head, written AFTER the commit.
+       *
+       * The ordering is not incidental. Written before the commit, a rollback
+       * would leave the file claiming a longer log than exists. A failed
+       * post-commit write is reported as an operation failure and verifyChain()
+       * treats the lag as fatal. The committed rows/file are preserved for
+       * repair or retry. */
+      try {
+        await audit.syncHeadFile(committedResult.auditHead);
+      } catch (err) {
+        err.dataCommitted = true;
+        err.auditCheckpointSyncFailed = true;
+        throw err;
+      }
+
+      return committedResult;
     });
 
     /* --- STEP 6: reply -------------------------------------------------
@@ -457,13 +539,57 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
         encrypted: true,
       });
   } catch (err) {
+    if (dataCommitted && err && typeof err === 'object') {
+      err.dataCommitted = true;
+    }
+
     /* --- CLEANUP ON FAILURE -------------------------------------------
-     * If we got as far as writing the file but the INSERT or COMMIT then failed,
-     * the database has forgotten everything while the file is still on disk.
-     * Delete it, or the uploads folder accumulates unreferenced encrypted files
-     * forever - and being encrypted, you could not even tell what they were. */
+     * Delete only a file whose database transaction definitely did not commit.
+     * A post-commit checkpoint error is still returned as a failure, but its
+     * referenced encrypted upload must remain exactly where the committed row
+     * says it is. */
     if (writtenFilename) {
-      await storage.deleteQuietly(writtenFilename);
+      let safeToDelete = !dataCommitted;
+
+      if (dataCommitted) {
+        const postCommitStage = err && err.auditCheckpointSyncFailed
+          ? 'the signed audit checkpoint failed'
+          : 'a later response step failed';
+        console.error(
+          `[submission] Data COMMIT succeeded but ${postCommitStage}; ` +
+            `preserving committed upload ${writtenFilename}.`
+        );
+      }
+
+      /* COMMIT may have succeeded even when the connection died before mysql2
+       * received its acknowledgement. In that case deleting the file here would
+       * leave a permanent resume row (and audit entry) pointing at nothing.
+       * Reconcile through a fresh pooled connection. If that check itself cannot
+       * run, preserve the encrypted file: an orphan can be investigated later,
+       * while a deleted file cannot be reconstructed without a backup. */
+      if (!dataCommitted && err.transactionCommitUncertain) {
+        try {
+          const rows = await db.query(
+            'SELECT id FROM resumes WHERE stored_filename = ? LIMIT 1',
+            [writtenFilename]
+          );
+          safeToDelete = rows.length === 0;
+          if (!safeToDelete) {
+            console.warn(
+              `[submission] COMMIT acknowledgement was lost, but resume ${rows[0].id} exists; ` +
+                `preserving ${writtenFilename}.`
+            );
+          }
+        } catch (reconcileErr) {
+          safeToDelete = false;
+          console.error(
+            `[submission] Could not determine whether an uncertain COMMIT stored ` +
+              `${writtenFilename}: ${reconcileErr.message}. The encrypted file was preserved.`
+          );
+        }
+      }
+
+      if (safeToDelete) await storage.deleteQuietly(writtenFilename);
     }
 
     if (err.code === 'ER_DUP_ENTRY') {

@@ -23,8 +23,26 @@ const rateLimit = require('express-rate-limit');
 const config = require('../config');
 const auth = require('../auth');
 const otp = require('../otp');
+const audit = require('../audit');
 
 const router = express.Router();
+
+/**
+ * A required audit failure is an availability failure, not permission to carry
+ * on without evidence. Keep the public message generic while the server log
+ * retains the stage and original error for repair.
+ */
+function auditUnavailable(res, err, extra = {}) {
+  console.error(
+    `[auth] Required audit ${err.auditStage || 'operation'} failed: ${err.stack || err.message}`
+  );
+  return res.status(503).json({
+    ok: false,
+    error:
+      'Sign-in security logging is temporarily unavailable. No access was granted; please try again.',
+    ...extra,
+  });
+}
 
 /* ===========================================================================
  * RATE LIMITS
@@ -92,7 +110,18 @@ router.post('/auth/request-code', requestLimiter, auth.requireSameOrigin, async 
     });
   }
 
-  const outcome = await auth.requestLoginCode(req.body && req.body.email);
+  /* `req` is passed so the audit entry can record the IP address and user agent.
+   * Both are encrypted before they are stored - an IP address is personal data,
+   * and it is precisely the field an admin would use to identify somebody whose
+   * name they cannot read. */
+  let outcome;
+  try {
+    outcome = await auth.requestLoginCode(req.body && req.body.email, req);
+  } catch (err) {
+    if (!err.auditRequired) throw err;
+    auth.clearCookie(res, auth.CHALLENGE_COOKIE);
+    return auditUnavailable(res, err, { restart: true });
+  }
 
   if (!outcome.accepted) {
     if (outcome.reason === 'cooldown') {
@@ -136,8 +165,17 @@ router.post('/auth/request-code', requestLimiter, auth.requireSameOrigin, async 
 /* ===========================================================================
  * POST /auth/verify-code
  * ======================================================================== */
-router.post('/auth/verify-code', verifyLimiter, auth.requireSameOrigin, (req, res) => {
-  const outcome = auth.verifyLoginCode(req, req.body && req.body.code);
+router.post('/auth/verify-code', verifyLimiter, auth.requireSameOrigin, async (req, res) => {
+  let outcome;
+  try {
+    outcome = await auth.verifyLoginCode(req, req.body && req.body.code);
+  } catch (err) {
+    if (!err.auditRequired) throw err;
+    /* The OTP verifier may already have consumed or incremented the challenge.
+     * Force a clean restart instead of letting a half-completed login continue. */
+    auth.clearCookie(res, auth.CHALLENGE_COOKIE);
+    return auditUnavailable(res, err, { restart: true });
+  }
 
   switch (outcome.result) {
     case auth.VERIFY.OK:
@@ -217,13 +255,40 @@ router.post('/auth/cancel', auth.requireSameOrigin, (req, res) => {
  * on any page on the internet, and a link prefetcher can sign you out just by
  * hovering.
  * ======================================================================== */
-router.post('/auth/logout', auth.requireSameOrigin, (req, res) => {
+router.post('/auth/logout', auth.requireSameOrigin, async (req, res) => {
   const session = auth.getSession(req);
-  if (session) {
-    console.log(`[auth] ${new Date().toISOString()}  LOGOUT          ${session.email}`);
-  }
+
+  /* Clear browser credentials first, and keep these headers on every response
+   * even if the required audit write fails. Logging availability must never trap
+   * a user inside a session they explicitly asked to end. */
   auth.clearCookie(res, auth.SESSION_COOKIE);
   auth.clearCookie(res, auth.CHALLENGE_COOKIE);
+
+  if (session) {
+    console.log(`[auth] ${new Date().toISOString()}  LOGOUT          actor=<encrypted audit field>`);
+    /* Recording the END of a session, not just the start, is what makes the log
+     * answer "how long was this person signed in?" - and an absent logout is
+     * itself informative: the session was abandoned or expired rather than closed. */
+    try {
+      await audit.recordRequired(
+        audit.fromRequest(req, {
+          eventType: audit.EVENT.LOGOUT,
+          outcome: audit.OUTCOME.OK,
+          actor: session.email,
+          sessionId: session.jti || null,
+        })
+      );
+    } catch (err) {
+      if (!err.auditRequired) throw err;
+      return auditUnavailable(res, err, {
+        signedOut: true,
+        redirect: '/login',
+        error:
+          'You were signed out, but the security audit checkpoint could not be completed. ' +
+          'An administrator must repair logging before further access.',
+      });
+    }
+  }
   res.json({ ok: true, redirect: '/login' });
 });
 

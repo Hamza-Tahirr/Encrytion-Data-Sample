@@ -27,21 +27,100 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+/* Keep the encrypted development-mail regression out of the real logs/
+ * directory. config.js honours this alternate root only in NODE_ENV=test, so a
+ * stray production environment variable cannot redirect operational evidence. */
+const SOURCE_PROJECT_ROOT = path.resolve(__dirname, '..');
+const TEST_PROJECT_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'cv-auth-test-'));
+process.env.NODE_ENV = 'test';
+process.env.CV_TEST_PROJECT_ROOT = TEST_PROJECT_ROOT;
 
 const config = require('../src/config');
 const cryptoModule = require('../src/crypto');
 const otp = require('../src/otp');
+
+/* auth.js now records security events through src/audit.js. These are unit tests
+ * for OTP/session behaviour, not an integration test, and writing dozens of test
+ * attempts into the real immutable audit chain would both pollute production
+ * evidence and keep the MySQL pool alive after the suite.
+ *
+ * Install a tiny in-memory audit sink in Node's module cache BEFORE auth.js is
+ * required. The HTTP/E2E suite exercises the real database-backed audit path.
+ */
+const auditPath = require.resolve('../src/audit');
+const auditEvents = [];
+let requiredAuditFailure = null;
+require.cache[auditPath] = {
+  id: auditPath,
+  filename: auditPath,
+  loaded: true,
+  exports: {
+    EVENT: Object.freeze({
+      LOGIN_CODE_REQUESTED: 'login.code_requested',
+      LOGIN_CODE_DENIED: 'login.code_denied',
+      LOGIN_CODE_DELIVERY_FAILED: 'login.code_delivery_failed',
+      LOGIN_OK: 'login.ok',
+      LOGIN_BAD_CODE: 'login.bad_code',
+      LOGIN_CODE_LOCKED: 'login.code_locked',
+      LOGIN_CODE_EXPIRED: 'login.code_expired',
+      LOGIN_DENIED: 'login.denied',
+      LOGOUT: 'login.logout',
+    }),
+    OUTCOME: Object.freeze({ OK: 'ok', DENIED: 'denied', FAILED: 'failed' }),
+    fromRequest: (_req, entry) => entry,
+    record: async (entry) => {
+      auditEvents.push(entry);
+      return { seq: auditEvents.length };
+    },
+    recordRequired: async (entry) => {
+      if (requiredAuditFailure) {
+        const err =
+          requiredAuditFailure instanceof Error
+            ? requiredAuditFailure
+            : new Error(String(requiredAuditFailure));
+        err.auditRequired = true;
+        err.auditStage = 'test';
+        throw err;
+      }
+      auditEvents.push(entry);
+      return { seq: auditEvents.length };
+    },
+  },
+};
 const auth = require('../src/auth');
 const mailer = require('../src/mailer');
+
+async function settleBackgroundWork() {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function withStubbedMailer(stub, fn) {
+  const original = mailer.sendLoginCode;
+  mailer.sendLoginCode = stub;
+  try {
+    const result = await fn();
+    await settleBackgroundWork();
+    return result;
+  } finally {
+    await settleBackgroundWork();
+    mailer.sendLoginCode = original;
+  }
+}
 
 const keys = config.encryption.keys;
 
 /**
  * The address the server is configured to authorise.
  *
- * Read from .env, NOT hard-coded here. `.env` holds only an HMAC of the address in
- * AUTHORIZED_USERS - the entire point being that it is not discoverable in the
- * repository - and a one-way HMAC cannot be reversed, so the test has to be told.
+ * Read from a test-only environment value, NOT hard-coded here. AUTHORIZED_USERS
+ * holds only an HMAC - the entire point being that the address is not discoverable
+ * from that setting - and a one-way HMAC cannot be reversed, so this direct unit
+ * suite has to be told the plaintext address separately.
  *
  * Writing the literal here would quietly undo the design this suite exists to
  * verify. Worth remembering generally: a test that needs a secret is a place where
@@ -57,7 +136,8 @@ if (!ALLOWED_EMAIL || !ALLOWED_EMAIL.includes('@')) {
     '\nTEST_ALLOWED_EMAIL is not set in .env.\n' +
       'The suite needs to know which address the server treats as authorised.\n' +
       'It cannot work that out on its own - AUTHORIZED_USERS holds a one-way HMAC.\n' +
-      '\n  Add to .env:  TEST_ALLOWED_EMAIL=the.address@you.authorised\n'
+      '\n  Set TEST_ALLOWED_EMAIL only for this local test process, or temporarily in .env.\n' +
+      '  Remove it from deployed configuration because it is plaintext.\n'
   );
   process.exit(1);
 }
@@ -580,9 +660,18 @@ async function run() {
      * of storing only an HMAC - the config would be unreadable while the login
      * page handed out the answer. */
     otp._clearAll();
-    const good = await auth.requestLoginCode(ALLOWED_EMAIL);
-    otp._clearAll();
-    const bad = await auth.requestLoginCode(`definitely.not.allowed@${domainOf(ALLOWED_EMAIL)}`);
+    const firstEvent = auditEvents.length;
+    const { good, bad } = await withStubbedMailer(
+      async () => ({ via: 'unit-test' }),
+      async () => {
+        const allowed = await auth.requestLoginCode(ALLOWED_EMAIL);
+        otp._clearAll();
+        const denied = await auth.requestLoginCode(
+          `definitely.not.allowed@${domainOf(ALLOWED_EMAIL)}`
+        );
+        return { good: allowed, bad: denied };
+      }
+    );
 
     assertEqual(good.accepted, bad.accepted, 'accepted flag is identical');
     assertEqual(
@@ -591,6 +680,70 @@ async function run() {
       'both receive a challenge token'
     );
     assertTrue(Boolean(bad.challengeToken), 'an unauthorised address still gets a challenge');
+    assertEqual(auditEvents[firstEvent].eventType, 'login.code_requested', 'allowed audit');
+    assertEqual(auditEvents[firstEvent + 1].eventType, 'login.code_denied', 'denied audit');
+  });
+
+  await test('A valid code request is durably audited BEFORE delivery starts', async () => {
+    otp._clearAll();
+    const firstEvent = auditEvents.length;
+    let auditWasPresentWhenDeliveryStarted = false;
+
+    await withStubbedMailer(
+      async () => {
+        auditWasPresentWhenDeliveryStarted =
+          auditEvents[firstEvent] &&
+          auditEvents[firstEvent].eventType === 'login.code_requested';
+        return { via: 'unit-test' };
+      },
+      () => auth.requestLoginCode(ALLOWED_EMAIL)
+    );
+
+    assertTrue(auditWasPresentWhenDeliveryStarted, 'delivery started before required audit');
+  });
+
+  await test('An audit failure prevents delivery and destroys the pending challenge', async () => {
+    otp._clearAll();
+    let deliveries = 0;
+    let threw = false;
+    requiredAuditFailure = new Error('simulated required audit outage');
+
+    try {
+      await withStubbedMailer(
+        async () => {
+          deliveries += 1;
+          return { via: 'unit-test' };
+        },
+        () => auth.requestLoginCode(ALLOWED_EMAIL)
+      );
+    } catch (err) {
+      threw = /simulated required audit outage/.test(err.message);
+    } finally {
+      requiredAuditFailure = null;
+    }
+
+    assertTrue(threw, 'request did not fail closed');
+    assertEqual(deliveries, 0, 'email deliveries');
+    assertEqual(otp.pendingCount(), 0, 'pending challenges');
+  });
+
+  await test('A delivery failure becomes a second durable audit event', async () => {
+    otp._clearAll();
+    const firstEvent = auditEvents.length;
+
+    await withStubbedMailer(
+      async () => {
+        throw new Error('simulated SMTP refusal');
+      },
+      () => auth.requestLoginCode(ALLOWED_EMAIL)
+    );
+
+    const added = auditEvents.slice(firstEvent).map((entry) => entry.eventType);
+    assertEqual(added[0], 'login.code_requested', 'first event');
+    assertTrue(
+      added.includes('login.code_delivery_failed'),
+      'delivery failure was not durably audited'
+    );
   });
 
   await test('A correct code for an UNAUTHORISED address still cannot sign in', async () => {
@@ -601,7 +754,7 @@ async function run() {
     const intruder = `intruder@${domainOf(ALLOWED_EMAIL)}`;
     const { code, challengeId } = otp.issue(intruder);
 
-    const outcome = auth.verifyLoginCode(reqWithChallenge(intruder, challengeId), code);
+    const outcome = await auth.verifyLoginCode(reqWithChallenge(intruder, challengeId), code);
     assertEqual(outcome.result, auth.VERIFY.NOT_ALLOWED, 'result');
     assertTrue(!outcome.sessionToken, 'no session is issued');
   });
@@ -630,19 +783,39 @@ async function run() {
 
   await test('The full happy path issues a session', async () => {
     otp._clearAll();
+    const firstEvent = auditEvents.length;
     const { code, challengeId } = otp.issue(ALLOWED_EMAIL);
-    const outcome = auth.verifyLoginCode(reqWithChallenge(ALLOWED_EMAIL, challengeId), code);
+    const outcome = await auth.verifyLoginCode(reqWithChallenge(ALLOWED_EMAIL, challengeId), code);
     assertEqual(outcome.result, auth.VERIFY.OK, 'result');
     assertEqual(outcome.email, ALLOWED_EMAIL, 'email');
     assertTrue(Boolean(outcome.sessionToken), 'a session token is issued');
 
     const claims = cryptoModule.verifySession(keys, outcome.sessionToken, config.session.epoch);
     assertEqual(claims.purpose, 'admin-session', 'the session has the right purpose');
+    assertEqual(auditEvents[firstEvent].eventType, 'login.ok', 'durable event before return');
+  });
+
+  await test('A correct code cannot produce a session when required audit fails', async () => {
+    otp._clearAll();
+    const { code, challengeId } = otp.issue(ALLOWED_EMAIL);
+    requiredAuditFailure = new Error('simulated LOGIN_OK audit outage');
+    let threw = false;
+
+    try {
+      await auth.verifyLoginCode(reqWithChallenge(ALLOWED_EMAIL, challengeId), code);
+    } catch (err) {
+      threw = /simulated LOGIN_OK audit outage/.test(err.message);
+    } finally {
+      requiredAuditFailure = null;
+    }
+
+    assertTrue(threw, 'successful OTP verification did not fail closed');
+    assertEqual(otp.pendingCount(), 0, 'single-use challenge should remain consumed');
   });
 
   await test('No challenge cookie means no login', async () => {
     otp._clearAll();
-    const outcome = auth.verifyLoginCode(fakeReq(), '123456');
+    const outcome = await auth.verifyLoginCode(fakeReq(), '123456');
     assertEqual(outcome.result, auth.VERIFY.NO_CHALLENGE, 'result');
   });
 
@@ -656,7 +829,10 @@ async function run() {
       config.session.epoch
     );
     const broken = token.slice(0, -1) + (token.at(-1) === 'A' ? 'B' : 'A');
-    const outcome = auth.verifyLoginCode(fakeReq(`${auth.CHALLENGE_COOKIE}=${broken}`), code);
+    const outcome = await auth.verifyLoginCode(
+      fakeReq(`${auth.CHALLENGE_COOKIE}=${broken}`),
+      code
+    );
     assertEqual(outcome.result, auth.VERIFY.NO_CHALLENGE, 'result');
   });
 
@@ -669,7 +845,10 @@ async function run() {
     const { code, challengeId } = otp.issue(intruder);
 
     // A cookie claiming the ALLOWED address, but with the intruder's challenge id.
-    const outcome = auth.verifyLoginCode(reqWithChallenge(ALLOWED_EMAIL, challengeId), code);
+    const outcome = await auth.verifyLoginCode(
+      reqWithChallenge(ALLOWED_EMAIL, challengeId),
+      code
+    );
     assertEqual(
       outcome.result,
       auth.VERIFY.NO_CHALLENGE,
@@ -688,7 +867,7 @@ async function run() {
       3600,
       config.session.epoch
     );
-    const outcome = auth.verifyLoginCode(
+    const outcome = await auth.verifyLoginCode(
       fakeReq(`${auth.CHALLENGE_COOKIE}=${sessionToken}`),
       code
     );
@@ -703,7 +882,7 @@ async function run() {
 
     let last = null;
     for (let i = 0; i <= config.otp.maxAttempts; i += 1) {
-      last = auth.verifyLoginCode(req, wrong);
+      last = await auth.verifyLoginCode(req, wrong);
     }
     assertEqual(last.result, auth.VERIFY.LOCKED, 'result');
   });
@@ -894,7 +1073,7 @@ async function run() {
    * ================================================================== */
   section('12. Email delivery');
 
-  await test('Without SMTP, the code goes to the console and a log file', async () => {
+  await test('Without SMTP, the on-disk fallback is encrypted and authenticated', async () => {
     if (config.smtp.configured) {
       // SMTP is set up on this machine, so the fallback is not in play.
       return;
@@ -903,15 +1082,24 @@ async function run() {
     assertEqual(result.via, 'console', 'delivered via the console fallback');
 
     const fs = require('node:fs');
-    assertTrue(fs.existsSync(mailer.LOG_FILE), 'the log file was written');
-    const log = fs.readFileSync(mailer.LOG_FILE, 'utf8');
-    assertTrue(log.includes('424242'), 'the code is in the log');
+    assertTrue(fs.existsSync(mailer.LOG_FILE), 'the encrypted log file was written');
+    const raw = fs.readFileSync(mailer.LOG_FILE);
+    assertTrue(!raw.includes(Buffer.from('424242')), 'the code is not plaintext on disk');
+    assertTrue(
+      !raw.includes(Buffer.from(ALLOWED_EMAIL)),
+      'the email address is not plaintext on disk'
+    );
+
+    const records = await mailer.readDevelopmentCodes({ limit: 10 });
+    const last = records[records.length - 1];
+    assertEqual(last.code, '424242', 'the key opens the newest encrypted record');
+    assertEqual(last.to, ALLOWED_EMAIL, 'the encrypted recipient round-trips');
   });
 
   await test('The console fallback REFUSES to run in production', async () => {
-    /* The one place the convenience is not allowed to apply. Codes in a log file on
-     * a live host means anyone who can read that file can sign in - so it fails
-     * loudly at startup rather than degrading quietly.
+    /* The one place the convenience is not allowed to apply. The disk file is
+     * encrypted, but codes are still printed to the live server console; anybody
+     * watching that console could sign in. Production therefore fails loudly.
      *
      * Tested in a CHILD PROCESS with NODE_ENV=production, because `config` is
      * Object.freeze'd and its properties are therefore non-configurable - the first
@@ -928,7 +1116,7 @@ async function run() {
         process.execPath,
         ['-e', "require('./src/mailer').assertSafeForEnvironment(); console.log('DID NOT THROW');"],
         {
-          cwd: config.projectRoot,
+          cwd: SOURCE_PROJECT_ROOT,
           encoding: 'utf8',
           env: { ...process.env, NODE_ENV: 'production', SMTP_HOST: '' },
         }
@@ -945,9 +1133,9 @@ async function run() {
     );
   });
 
-  await test('The fallback is allowed in development', async () => {
+  await test('The fallback is allowed outside production', async () => {
     if (config.smtp.configured) return;
-    // Must not throw with NODE_ENV=development.
+    // This suite runs with NODE_ENV=test; every non-production mode is allowed.
     mailer.assertSafeForEnvironment();
   });
 
@@ -979,7 +1167,26 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error('\nThe auth test runner crashed:', err);
-  process.exit(1);
-});
+run()
+  .catch((err) => {
+    console.error('\nThe auth test runner crashed:', err);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    const tempBase = path.resolve(os.tmpdir());
+    const resolved = path.resolve(TEST_PROJECT_ROOT);
+    const relative = path.relative(tempBase, resolved);
+    if (
+      relative === '' ||
+      relative === '..' ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative) ||
+      relative.includes(path.sep) ||
+      !path.basename(resolved).startsWith('cv-auth-test-')
+    ) {
+      console.error(`Refusing auth-test cleanup outside its validated temporary root.`);
+      process.exitCode = 1;
+      return;
+    }
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });

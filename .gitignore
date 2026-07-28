@@ -11,6 +11,13 @@
 .env
 .env.local
 .env.*.local
+# Elevated MySQL credentials are deliberately separate so the web process never
+# loads them. Only .env.admin.example is safe to commit.
+.env.admin
+.env.admin.local
+.env.admin.*.local
+.env.admin.*.tmp
+.env.*.tmp
 *.pem
 *.key
 *.p12
@@ -27,16 +34,18 @@ uploads/
 decrypted/
 
 # --- Login codes ---
-# When no SMTP is configured, six-digit login codes are written here so you can
-# use the app without an email provider. Anyone who can read this file can sign
-# in, so it must never be committed. (The fallback also refuses to run when
-# NODE_ENV=production - see src/mailer.js.)
+# When no SMTP is configured, the development fallback writes authenticated,
+# encrypted login-code records here and also prints the code to the live server
+# console. The directory also holds the signed audit-chain checkpoint. These
+# files are sensitive and must never be committed. The fallback refuses to run
+# in production - see src/mailer.js.
 logs/
 
 # --- Backups ---
 # mysqldump output and uploads archives. Note that a backup taken BEFORE the
 # encryption migration contains the data in PLAINTEXT.
 backups/
+*.cvbak
 *.sql.gz
 *.dump
 before-encryption*.sql

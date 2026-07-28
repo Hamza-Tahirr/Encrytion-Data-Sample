@@ -46,16 +46,24 @@
  * it is what TLS 1.2 cipher suites used for years.
  *
  * ===========================================================================
- *  KEY SEPARATION (why one key becomes three)
+ *  KEY SEPARATION (why one key becomes eleven)
  * ===========================================================================
- * `.env` holds ONE master key. From it we derive three separate sub-keys with
+ * `.env` holds ONE master key. From it we derive eleven separate sub-keys with
  * HKDF (RFC 5869), each labelled with its purpose:
  *
- *   ENCRYPTION key  -> encrypts field values and file contents
- *   BLIND-INDEX key -> HMACs email addresses so they stay searchable
- *   MAC key         -> HMACs rows and files for tamper detection
+ *   ENCRYPTION key   -> encrypts field values and file contents
+ *   BLIND-INDEX key  -> HMACs email addresses so they stay searchable
+ *   MAC key          -> HMACs rows and files for tamper detection
+ *   FINGERPRINT key  -> keyed hash of file contents, for duplicate detection
+ *   SESSION key      -> signs login session cookies
+ *   ALLOWLIST key    -> hashes the addresses permitted to log in
+ *   OTP key          -> hashes the six-digit login codes
+ *   AUDIT-ACTOR key  -> indexes audit actors without linking them to candidates
+ *   AUDIT-CHAIN key  -> links audit log entries into a tamper-evident chain
+ *   BACKUP key       -> encrypts backup archives
+ *   BACKUP-MAC key   -> authenticates backup archives
  *
- * WHY NOT JUST USE THE SAME KEY FOR ALL THREE? Because reusing one key across
+ * WHY NOT JUST USE THE SAME KEY FOR ALL OF THEM? Because reusing one key across
  * different algorithms is how subtle breaks happen. If the same key both
  * encrypts and MACs, certain constructions let an attacker use one operation as
  * an oracle for the other. The rule is: one key, one purpose. HKDF makes
@@ -65,6 +73,13 @@
  * The ENCRYPTION key is the one you paste into MySQL for DB-level decryption.
  * Run `npm run keygen -- --show` to print it. Note that this means the MySQL
  * path can decrypt but cannot verify the MAC - see db/03_decrypt_at_db_level.sql.
+ *
+ * THAT LAST POINT IS WHY THE BACKUP KEY IS SEPARATE, and it is worth spelling
+ * out. This project deliberately hands the ENCRYPTION sub-key to MySQL so that a
+ * DBA can run AES_DECRYPT. If backups were sealed with that same key, everyone
+ * you ever gave the MySQL key to could also decrypt every backup archive you
+ * ever produced - including ones taken before they were given access. A separate
+ * backup key means the MySQL decryption key does not open the backups.
  */
 
 'use strict';
@@ -245,6 +260,62 @@ function createKeyRing(rawMasterKey) {
      * ENCRYPTION_KEY, which is what makes hashing the code worth doing at all.
      */
     otp: deriveSubKey(master, 'login-code/hmac-sha256'),
+
+    /**
+     * Indexes actors in the audit log.
+     *
+     * This MUST NOT reuse blindIndex. Reusing it would make
+     * audit_log.actor_blind_index directly comparable with
+     * candidates.email_blind_index. A database reader could then submit a guessed
+     * address to the login form, observe the audit index, and identify the
+     * candidate row carrying the same value.
+     */
+    auditActorIndex: deriveSubKey(master, 'audit-actor-index/hmac-sha256'),
+
+    /**
+     * Links audit log entries into a tamper-evident chain.
+     *
+     * THIS IS THE MOST IMPORTANT SUB-KEY IN THE FILE, because it is the only
+     * thing in the entire design that constrains a database ADMINISTRATOR.
+     *
+     * Encryption stops an admin READING the data. Nothing stops an admin
+     * DELETING it - DELETE and TRUNCATE never look at row contents, so there is
+     * no point in that operation where a key could be demanded. That is a
+     * property of how databases work, not a gap in this implementation.
+     *
+     * What a keyed chain does instead is make deletion and alteration
+     * IMPOSSIBLE TO HIDE. Each entry's hash covers the previous entry's hash, so
+     * the log is a linked list sealed end to end. Remove entry 5, or change one
+     * byte of it, and every hash from 6 onwards no longer matches.
+     *
+     * WHY THIS KEY EXISTS RATHER THAN A PLAIN SHA-256 CHAIN. With an unkeyed
+     * hash, an admin who deleted entries 5 to 10 could simply RECOMPUTE the
+     * chain from entry 11 onward - the arithmetic is public, so the repaired log
+     * would verify perfectly and the deletion would be invisible. Keying the
+     * chain with HMAC means recomputation requires this key. An admin holding
+     * every database privilege but not the key can destroy the log, but cannot
+     * produce a log that passes verification. Destruction is loud; forgery is
+     * what had to be prevented.
+     *
+     * It follows that the audit log is the integrity backstop for the WHOLE
+     * database, not just for itself: every submission writes an entry, so
+     * deleting a candidate row leaves its audit entry behind, and deleting that
+     * entry breaks the chain.
+     */
+    auditChain: deriveSubKey(master, 'audit-chain/hmac-sha256'),
+
+    /**
+     * Encrypts backup archives.
+     *
+     * Separate from the field-encryption key on purpose - see the note about
+     * MySQL at the top of this file. The short version: the encryption sub-key
+     * gets handed out for DB-level decryption, and a backup archive should not
+     * be openable by everyone who was ever given that.
+     */
+    backup: deriveSubKey(master, 'backup-archive/aes-256-cbc'),
+
+    /** Authenticates backup bytes independently of every other MAC in the app. */
+    backupMac: deriveSubKey(master, 'backup-archive/hmac-sha256'),
   };
 
   /* Overwrite the master key in memory now that the sub-keys exist. It is not
@@ -395,16 +466,29 @@ function decryptField(keys, ct, iv) {
  * migration is needed. Had that not been true, changing this function would have
  * required recomputing every blind index in the table.
  */
-function blindIndex(keys, value) {
-  const normalised = String(value === null || value === undefined ? '' : value)
-    // Control characters. Invisible, and no real email or name contains one.
-    .replace(/[ --]/g, '')
-    // Zero-width space / non-joiner / joiner / BOM. These are the ones that make
-    // two visually identical strings compare as different.
-    .replace(/[​-‍﻿]/g, '')
+function normalizeEmail(value) {
+  return String(value === null || value === undefined ? '' : value)
+    /* C0/C1 controls and DEL are never meaningful in an email address. Use
+     * escaped code points here rather than embedding invisible bytes in source. */
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, '')
+    // Strip only the explicitly invisible Unicode formatting characters.
+    .replace(/[\u200b-\u200d\ufeff]/gu, '')
     .trim()
     .toLowerCase();
-  return crypto.createHmac('sha256', keys.blindIndex).update(normalised, 'utf8').digest('hex');
+}
+
+function keyedEmailIndex(key, value) {
+  return crypto.createHmac('sha256', key).update(normalizeEmail(value), 'utf8').digest('hex');
+}
+
+function blindIndex(keys, value) {
+  return keyedEmailIndex(keys.blindIndex, value);
+}
+
+/** Audit actors use a separate namespace so their indexes cannot identify rows
+ * in candidates merely by equality. */
+function auditActorBlindIndex(keys, value) {
+  return keyedEmailIndex(keys.auditActorIndex, value);
 }
 
 /* ===========================================================================
@@ -465,15 +549,21 @@ function macMatches(expectedHex, actualHex) {
   if (
     typeof expectedHex !== 'string' ||
     typeof actualHex !== 'string' ||
-    expectedHex.length !== MAC_HEX_LENGTH ||
-    actualHex.length !== MAC_HEX_LENGTH
+    !/^[0-9a-fA-F]{64}$/.test(expectedHex) ||
+    !/^[0-9a-fA-F]{64}$/.test(actualHex)
   ) {
     return false;
   }
-  return crypto.timingSafeEqual(
-    Buffer.from(expectedHex, 'hex'),
-    Buffer.from(actualHex, 'hex')
-  );
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(expectedHex, 'hex'),
+      Buffer.from(actualHex, 'hex')
+    );
+  } catch {
+    /* Defensive last line: malformed values are untrusted database input.
+     * Integrity checks must report false, never turn corruption into a crash. */
+    return false;
+  }
 }
 
 /* ===========================================================================
@@ -589,6 +679,190 @@ function looksEncrypted(buffer) {
 }
 
 /* ===========================================================================
+ * AUDIT CHAIN - making deletion and alteration impossible to HIDE
+ *
+ * The audit log is a hash chain. Entry n's hash covers entry n-1's hash, so the
+ * whole log is sealed end to end:
+ *
+ *   entry_hash[0] = HMAC(k, GENESIS || fields[0])
+ *   entry_hash[n] = HMAC(k, entry_hash[n-1] || fields[n])
+ *
+ * Change one byte of entry 5, or delete it outright, and entry 6's stored hash
+ * stops matching what entry 6 recomputes to. Verification walks the chain and
+ * reports the first entry where that happens.
+ *
+ * See the auditChain note in createKeyRing() for why this is HMAC rather than a
+ * bare SHA-256 - it is the difference between "an admin cannot hide a deletion"
+ * and "an admin repairs the chain in one line of SQL".
+ *
+ * THE ONE ATTACK A CHAIN DOES NOT CATCH BY ITSELF: truncating the TAIL. Deleting
+ * the last N entries leaves a chain that is internally perfect - it is simply
+ * shorter, and nothing inside the log says how long it should be. That is why
+ * appendEntry() also writes a SIGNED HEAD RECORD outside the database
+ * (logs/audit-head.json). The head record is MACed with this same key, so an
+ * admin without the key cannot forge a shorter one to match. See signAuditHead().
+ * ======================================================================== */
+
+/**
+ * The chain's starting value: 64 zeros. The first entry has no predecessor, and
+ * an explicit genesis constant is better than a NULL because it keeps the hash
+ * computation identical for every entry, including the first.
+ */
+const AUDIT_GENESIS_HASH = '0'.repeat(MAC_HEX_LENGTH);
+
+/**
+ * Compute one audit entry's chain hash.
+ *
+ * @param {object} keys
+ * @param {string} prevHash  entry_hash of the previous entry, or AUDIT_GENESIS_HASH
+ * @param {Array<Buffer|string|null>} parts  this entry's fields, in a FIXED order
+ *
+ * NULL IS ENCODED DISTINCTLY FROM AN EMPTY VALUE, and that is not fussiness. If
+ * both hashed to the same bytes, an admin could change a NULL ip_ct to an empty
+ * string (or the reverse) and the chain would still verify - a silent edit, which
+ * is precisely what this construction exists to prevent. The `:n:` marker and the
+ * `:b<len>:` prefix keep the two cases separate, and the length prefix stops the
+ * canonicalisation attack described in computeRowMac().
+ */
+function auditEntryHash(keys, prevHash, parts) {
+  const hmac = crypto.createHmac('sha256', keys.auditChain);
+  hmac.update(`v${FORMAT_VERSION}:audit-chain:`);
+
+  /* The previous hash is length-prefixed exactly like a field, so that it cannot
+   * be confused with the first field of the entry. */
+  const prev = Buffer.from(String(prevHash === null || prevHash === undefined ? '' : prevHash), 'utf8');
+  hmac.update(`:b${prev.length}:`);
+  hmac.update(prev);
+
+  for (const part of parts) {
+    if (part === null || part === undefined) {
+      hmac.update(':n:'); // NULL - deliberately not the same as an empty value
+      continue;
+    }
+    const buf = Buffer.isBuffer(part) ? part : Buffer.from(String(part), 'utf8');
+    hmac.update(`:b${buf.length}:`);
+    hmac.update(buf);
+  }
+
+  return hmac.digest('hex');
+}
+
+/**
+ * MAC the chain head, so the "how long should this log be?" record cannot be
+ * forged by someone who can write the file but does not have the key.
+ *
+ * Without this, tail truncation would be trivially concealable: delete the last
+ * fifty entries, then edit logs/audit-head.json to claim the log is fifty entries
+ * shorter. With it, that edit produces a head record whose MAC does not verify,
+ * and `npm run audit:verify` says so.
+ *
+ * Being honest about the limit: an attacker holding the KEY can forge both the
+ * chain and the head, and this whole construction falls. It defends against the
+ * adversary the requirement actually named - a database administrator, with every
+ * privilege MySQL can grant and no access to ENCRYPTION_KEY.
+ */
+function signAuditHead(keys, seq, entryHash) {
+  return crypto
+    .createHmac('sha256', keys.auditChain)
+    .update(`v${FORMAT_VERSION}:audit-head:`)
+    .update(`:${String(seq).length}:`)
+    .update(String(seq))
+    .update(`:${String(entryHash).length}:`)
+    .update(String(entryHash))
+    .digest('hex');
+}
+
+/* ===========================================================================
+ * BACKUP ARCHIVES
+ *
+ * Same construction as encryptFile(), with two differences:
+ *
+ *   * its own magic bytes, so a backup cannot be mistaken for a CV; and
+ *   * its own KEY - see the note at the top of this file. The field-encryption
+ *     key is deliberately handed out for MySQL-side decryption, and a backup
+ *     archive must not be openable by everyone who has ever been given that.
+ *
+ * NOTE ON SIZE: this works on whole buffers, so the archive is held in memory
+ * while it is sealed. Fine at this project's scale (kilobytes to a few megabytes)
+ * and it keeps the format identical to the file path, which is worth more here
+ * than streaming. If your dumps ever reach hundreds of megabytes, convert this to
+ * a stream with crypto.createCipheriv piped through - the format does not change.
+ * ======================================================================== */
+
+/**
+ * Backup v1 used the application's general integrity key for its HMAC. Version 2
+ * derives a backup-only MAC key. Keep v1 decrypt-only support so archives made
+ * before this separation remain recoverable; all new archives are v2.
+ */
+const BACKUP_MAGIC_V1 = Buffer.from('CVBAK\x01', 'ascii'); // legacy, decrypt only
+const BACKUP_MAGIC = Buffer.from('CVBAK\x02', 'ascii'); // current version
+
+/**
+ * Seal a backup archive.
+ *
+ *   [ 6 bytes magic "CVBAK\x02" ][ 16 bytes IV ][ ciphertext ][ 32 bytes HMAC ]
+ *
+ * Encrypt-then-MAC, same as everywhere else: the HMAC covers the magic and the
+ * IV as well as the ciphertext, so truncation and IV substitution are detected
+ * before a single byte is decrypted.
+ */
+function encryptBackup(keys, plaintextBuffer) {
+  const iv = crypto.randomBytes(IV_BYTES);
+  const cipher = crypto.createCipheriv(CIPHER_ALGORITHM, keys.backup, iv);
+  const ct = Buffer.concat([cipher.update(plaintextBuffer), cipher.final()]);
+
+  const body = Buffer.concat([BACKUP_MAGIC, iv, ct]);
+  const mac = crypto.createHmac('sha256', keys.backupMac).update(body).digest();
+
+  return Buffer.concat([body, mac]);
+}
+
+/** Open a sealed backup archive. Verifies before decrypting. */
+function decryptBackup(keys, blob) {
+  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob);
+
+  const minimumLength = BACKUP_MAGIC.length + IV_BYTES + 16 + 32;
+  if (buf.length < minimumLength) {
+    throw new Error(
+      `Backup archive is only ${buf.length} bytes; the format needs at least ` +
+        `${minimumLength}. It is truncated or was never a backup.`
+    );
+  }
+
+  const magic = buf.subarray(0, BACKUP_MAGIC.length);
+  const isV2 = magic.compare(BACKUP_MAGIC) === 0;
+  const isV1 = magic.compare(BACKUP_MAGIC_V1) === 0;
+
+  if (!isV2 && !isV1) {
+    throw new Error(
+      'This file is not an encrypted backup archive (magic bytes missing). ' +
+        'A plain .sql or .zip from before backups were encrypted will look like this.'
+    );
+  }
+
+  const macStart = buf.length - 32;
+  const body = buf.subarray(0, macStart);
+  const storedMac = buf.subarray(macStart);
+  const expectedMac = crypto
+    .createHmac('sha256', isV2 ? keys.backupMac : keys.mac)
+    .update(body)
+    .digest();
+
+  if (!crypto.timingSafeEqual(expectedMac, storedMac)) {
+    throw new Error(
+      'Backup integrity check FAILED. The archive has been modified, or the ' +
+        'ENCRYPTION_KEY does not match the one it was sealed with. Refusing to restore it.'
+    );
+  }
+
+  const iv = body.subarray(BACKUP_MAGIC.length, BACKUP_MAGIC.length + IV_BYTES);
+  const ct = body.subarray(BACKUP_MAGIC.length + IV_BYTES);
+
+  const decipher = crypto.createDecipheriv(CIPHER_ALGORITHM, keys.backup, iv);
+  return Buffer.concat([decipher.update(ct), decipher.final()]);
+}
+
+/* ===========================================================================
  * LOGIN ALLOWLIST
  * ======================================================================== */
 
@@ -603,12 +877,7 @@ function looksEncrypted(buffer) {
  * than trusting the caller to have done it.
  */
 function allowlistHash(keys, email) {
-  const normalised = String(email === null || email === undefined ? '' : email)
-    .replace(/[ --]/g, '') // control characters
-    .replace(/[​-‍﻿]/g, '') // zero-width / BOM
-    .trim()
-    .toLowerCase();
-  return crypto.createHmac('sha256', keys.allowlist).update(normalised, 'utf8').digest('hex');
+  return keyedEmailIndex(keys.allowlist, email);
 }
 
 /**
@@ -770,7 +1039,9 @@ module.exports = {
 
   encryptField,
   decryptField,
+  normalizeEmail,
   blindIndex,
+  auditActorBlindIndex,
 
   computeRowMac,
   macMatches,
@@ -786,9 +1057,18 @@ module.exports = {
   decryptFile,
   looksEncrypted,
 
+  auditEntryHash,
+  signAuditHead,
+  AUDIT_GENESIS_HASH,
+
+  encryptBackup,
+  decryptBackup,
+
   CIPHER_ALGORITHM,
   KEY_BYTES,
   IV_BYTES,
   FORMAT_VERSION,
   FILE_MAGIC,
+  BACKUP_MAGIC,
+  BACKUP_MAGIC_V1,
 };
