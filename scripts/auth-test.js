@@ -964,12 +964,40 @@ async function run() {
   section('10. Session validation on every request');
 
   await test('A valid session cookie is accepted', async () => {
+    /* hardExp is REQUIRED on an admin session now. It is the absolute deadline that
+     * the sliding idle window is clamped to, and getSession refuses a session cookie
+     * without one - a token that lacks it predates the idle timeout and would
+     * otherwise run under the old, longer rules. See src/auth.js. */
     const token = cryptoModule.signSession(
-      keys, { email: ALLOWED_EMAIL, purpose: 'admin-session' }, 3600, config.session.epoch
+      keys,
+      {
+        email: ALLOWED_EMAIL,
+        purpose: 'admin-session',
+        hardExp: Math.floor(Date.now() / 1000) + config.session.ttlSeconds,
+      },
+      3600,
+      config.session.epoch
     );
     const session = auth.getSession(fakeReq(`${auth.SESSION_COOKIE}=${token}`));
     assertTrue(Boolean(session), 'accepted');
     assertEqual(session.email, ALLOWED_EMAIL, 'email');
+  });
+
+  await test('A session cookie with NO absolute deadline is refused', async () => {
+    /* The mirror of the test above, and the reason it had to change. Before the idle
+     * timeout, `exp` alone was the eight-hour deadline; such a token is still
+     * perfectly signed and unexpired, so nothing but this check rejects it. Without
+     * this, a browser holding a pre-upgrade cookie would keep a session that no
+     * inactivity timeout applied to - a timeout that exempts everyone already signed
+     * in is not a timeout. */
+    const token = cryptoModule.signSession(
+      keys, { email: ALLOWED_EMAIL, purpose: 'admin-session' }, 3600, config.session.epoch
+    );
+    assertEqual(
+      auth.getSession(fakeReq(`${auth.SESSION_COOKIE}=${token}`)),
+      null,
+      'a session without hardExp must be refused even though it is validly signed'
+    );
   });
 
   await test('A session for a NON-allowlisted email is rejected on EVERY request', async () => {

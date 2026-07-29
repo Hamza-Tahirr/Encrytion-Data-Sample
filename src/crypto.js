@@ -940,14 +940,41 @@ function b64u(buffer) {
  */
 function signSession(keys, claims, ttlSeconds, epoch = 1) {
   const nowSeconds = Math.floor(Date.now() / 1000);
+
+  /* THE ABSOLUTE DEADLINE, AND WHY exp IS CLAMPED TO IT.
+   *
+   * An idle timeout is implemented by re-signing this token on every
+   * authenticated request with a fresh, short `exp`. Done naively that is an
+   * unbounded extension: a session that is used often enough never expires, and
+   * SESSION_TTL_HOURS quietly stops meaning anything.
+   *
+   * So a caller may pass `hardExp` - an absolute unix time set ONCE at login and
+   * carried forward unchanged through every re-issue. `exp` is then the earlier of
+   * "now + the idle window" and that deadline. The clamp lives here, in the one
+   * function that mints tokens, rather than in each caller - a sliding window whose
+   * bound is enforced at the call sites is a sliding window that will eventually
+   * escape at a new call site. */
+  const requestedExp = nowSeconds + ttlSeconds;
+  const hardExp = typeof claims.hardExp === 'number' ? claims.hardExp : null;
+  const exp = hardExp === null ? requestedExp : Math.min(requestedExp, hardExp);
+
   const payload = {
     ...claims,
     iat: nowSeconds,
-    exp: nowSeconds + ttlSeconds,
+    exp,
     epoch,
-    // A random id so two tokens issued in the same second still differ, which
-    // makes them individually identifiable in the log.
-    jti: crypto.randomBytes(8).toString('hex'),
+    /* A random id so two tokens issued in the same second still differ, which
+     * makes them individually identifiable in the log.
+     *
+     * PRESERVED across a re-issue when the caller supplies one. Without this, every
+     * sliding-window refresh would mint a new jti and `npm run audit:show
+     * --sessions` could no longer group what one login went on to do - the audit
+     * trail would show one session per request. The value only ever comes from a
+     * token whose MAC has already been verified, so it is not attacker-chosen. */
+    jti:
+      typeof claims.jti === 'string' && /^[0-9a-f]{16}$/.test(claims.jti)
+        ? claims.jti
+        : crypto.randomBytes(8).toString('hex'),
   };
 
   const body = b64u(JSON.stringify(payload));
@@ -997,6 +1024,22 @@ function verifySession(keys, token, expectedEpoch = 1) {
   // A token issued in the future means a clock problem or a forgery attempt.
   if (typeof claims.iat !== 'number' || claims.iat > nowSeconds + 60) return null;
   if (claims.epoch !== expectedEpoch) return null;
+
+  /* The absolute deadline is checked here as well as being clamped at signing time.
+   *
+   * Belt and braces on purpose: the clamp in signSession() is what keeps a sliding
+   * session bounded, but it only protects tokens THIS build minted. A token signed
+   * by an earlier build - or by a future one with a bug in the clamp - would carry a
+   * hardExp that nothing enforced. Checking it on the way in costs one comparison
+   * and makes the deadline true of every token that is accepted, not merely of every
+   * token that is issued.
+   *
+   * A malformed hardExp is a rejection rather than an ignore. "Present but not a
+   * number" is either corruption or an attempt to disable the cap by making it
+   * unreadable, and neither deserves the benefit of the doubt. */
+  if ('hardExp' in claims) {
+    if (typeof claims.hardExp !== 'number' || claims.hardExp <= nowSeconds) return null;
+  }
 
   return claims;
 }

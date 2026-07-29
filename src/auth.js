@@ -462,13 +462,26 @@ async function verifyLoginCode(req, submittedCode) {
     return { result: VERIFY.NOT_ALLOWED };
   }
 
+  /* TWO DEADLINES, SET HERE, ONCE.
+   *
+   * `hardExp` is the absolute one - now + SESSION_TTL_HOURS - and it is the only
+   * place it is ever computed. Every later refresh carries this exact number
+   * forward, so the eight-hour cap is anchored to the LOGIN and cannot drift
+   * forward one request at a time.
+   *
+   * The token's own `exp` is the short idle window (SESSION_IDLE_MINUTES), so an
+   * abandoned session dies minutes after the last request rather than hours after
+   * the login. signSession clamps the idle window to hardExp, which matters for the
+   * last few minutes of a long session: without the clamp a request at 7h59m would
+   * push exp past the absolute cap. */
   const sessionToken = cryptoModule.signSession(
     keys,
     {
       email: challenge.email,
       purpose: 'admin-session',
+      hardExp: Math.floor(Date.now() / 1000) + config.session.ttlSeconds,
     },
-    config.session.ttlSeconds,
+    config.session.idleSeconds,
     config.session.epoch
   );
 
@@ -536,6 +549,25 @@ function getSession(req) {
   const claims = cryptoModule.verifySession(keys, token, config.session.epoch);
   if (!claims || claims.purpose !== 'admin-session') return null;
 
+  /* An admin session MUST carry an absolute deadline.
+   *
+   * verifySession enforces hardExp when it is present but tolerates its absence,
+   * because the challenge token has no use for one. For a session cookie its absence
+   * means the token predates the idle-timeout change - issued when `exp` alone was
+   * the eight-hour deadline - and honouring it would mean silently running one
+   * session under the old, longer rules while every other session used the new ones.
+   *
+   * Rejecting logs those holders out once, at the deploy, and they sign in again.
+   * That is the correct trade: a timeout that applies to everybody except the people
+   * who were already signed in is not a timeout. */
+  if (typeof claims.hardExp !== 'number') {
+    console.warn(
+      '[auth] Session rejected: no absolute deadline (hardExp). Issued before the ' +
+        'idle timeout existed - signing in again is all that is needed.'
+    );
+    return null;
+  }
+
   /* Re-check the allowlist on EVERY request, not just at login.
    *
    * This is what makes removing someone from AUTHORIZED_USERS take effect within
@@ -558,10 +590,79 @@ function getSession(req) {
  * a 401 JSON body. A fetch() call choking on an HTML login page is a needlessly
  * confusing way to discover you are logged out.
  */
+/**
+ * How stale a token must be before a request bothers re-issuing it.
+ *
+ * Without a floor, a page that fires six parallel fetches produces six Set-Cookie
+ * headers carrying six different tokens, and whichever response the browser
+ * processes last wins - harmless but wasteful, and it makes the audit log and the
+ * network tab needlessly noisy.
+ *
+ * 30 seconds is safe because it is far smaller than the idle window it protects: a
+ * user who is active at all refreshes at least every 30s of activity, so the
+ * effective timeout is still SESSION_IDLE_MINUTES and never less. If the two numbers
+ * were ever comparable, a busy user could be logged out mid-task - which is why this
+ * is asserted against the configured window below rather than left as a bare
+ * constant.
+ */
+const SESSION_REFRESH_AFTER_SECONDS = 30;
+
+if (config.session.idleSeconds <= SESSION_REFRESH_AFTER_SECONDS * 2) {
+  throw new Error(
+    `SESSION_IDLE_MINUTES is too small: the idle window is ${config.session.idleSeconds}s ` +
+      `but sessions are only refreshed after ${SESSION_REFRESH_AFTER_SECONDS}s of age, so an ` +
+      'active user could be logged out mid-request. Use at least 2 minutes.'
+  );
+}
+
+/**
+ * Slide the idle window forward - the whole idle-timeout mechanism.
+ *
+ * The session is a stateless signed token, so "last seen" cannot be recorded
+ * anywhere; the only way to express it is to re-mint the token with a later `exp`
+ * and let the old one die on its own. That is what makes this work with no session
+ * store, and it is also why the cookie's Max-Age tracks the idle window: the browser
+ * then drops the cookie at roughly the same moment the server would stop accepting
+ * it, so a returning user gets the login page rather than a puzzling 401.
+ *
+ * `hardExp` and `jti` are carried through unchanged. The first keeps the absolute
+ * cap anchored to the login; the second keeps every request of one session grouped
+ * under one identifier in the audit log.
+ */
+function slideSession(res, claims) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (nowSeconds - claims.iat < SESSION_REFRESH_AFTER_SECONDS) return;
+
+  /* Already at the absolute cap - there is nothing left to extend, and re-issuing
+   * would only produce a token identical in lifetime to the one presented. */
+  if (claims.hardExp - nowSeconds <= 1) return;
+
+  const refreshed = cryptoModule.signSession(
+    keys,
+    {
+      email: claims.email,
+      purpose: 'admin-session',
+      hardExp: claims.hardExp,
+      jti: claims.jti,
+    },
+    config.session.idleSeconds,
+    config.session.epoch
+  );
+
+  setCookie(
+    res,
+    SESSION_COOKIE,
+    refreshed,
+    Math.min(config.session.idleSeconds, claims.hardExp - nowSeconds)
+  );
+}
+
 function requireLogin(req, res, next) {
   const session = getSession(req);
   if (session) {
     req.user = session;
+    /* Before next(), so that a handler which ends the response cannot skip it. */
+    slideSession(res, session);
     return next();
   }
 
@@ -638,6 +739,8 @@ module.exports = {
   pendingEmail,
 
   getSession,
+  slideSession,
   requireLogin,
   requireSameOrigin,
+  SESSION_REFRESH_AFTER_SECONDS,
 };

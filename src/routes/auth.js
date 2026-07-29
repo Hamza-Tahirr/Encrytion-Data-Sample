@@ -180,7 +180,15 @@ router.post('/auth/verify-code', verifyLimiter, auth.requireSameOrigin, async (r
   switch (outcome.result) {
     case auth.VERIFY.OK:
       auth.clearCookie(res, auth.CHALLENGE_COOKIE);
-      auth.setCookie(res, auth.SESSION_COOKIE, outcome.sessionToken, config.session.ttlSeconds);
+      /* Max-Age is the IDLE window, not SESSION_TTL_HOURS.
+       *
+       * The token's own exp is the idle window too, and each authenticated request
+       * slides both forward (auth.slideSession). Leaving Max-Age at eight hours
+       * would mean the browser kept sending a cookie the server had already stopped
+       * accepting - so an abandoned tab would show a 401 or a redirect loop instead
+       * of the login page. Keeping the two in step means the cookie disappears at
+       * about the moment it stops working. */
+      auth.setCookie(res, auth.SESSION_COOKIE, outcome.sessionToken, config.session.idleSeconds);
       return res.json({ ok: true, redirect: '/' });
 
     case auth.VERIFY.WRONG_CODE:
@@ -299,14 +307,31 @@ router.get('/auth/me', (req, res) => {
   const session = auth.getSession(req);
   if (!session) return res.status(401).json({ ok: false, signedIn: false });
 
-  /* Only what the page actually displays. No internal claims, no token material -
+  /* THIS ROUTE DELIBERATELY DOES NOT SLIDE THE IDLE WINDOW.
+   *
+   * It calls auth.getSession directly rather than sitting behind auth.requireLogin,
+   * and that distinction is the whole reason the idle timeout works. requireLogin
+   * refreshes the token on every request it passes; if this endpoint did the same, a
+   * page that polled it to render a countdown would keep resetting the very clock it
+   * was displaying, and the session would never expire while a tab was open. An
+   * idle timeout defeated by its own progress bar is worse than none, because it
+   * looks like it is working.
+   *
+   * So this is a pure read: it reports the deadline without moving it.
+   *
+   * Only what the page actually displays. No internal claims, no token material -
    * the browser has no use for them, and every extra field is one more thing that
    * could leak through a screenshot or a copied URL. */
   res.json({
     ok: true,
     signedIn: true,
     email: session.email,
+    /* When this session dies if nothing further is requested. The browser uses it to
+     * decide when to stop showing a signed-in page. */
     expiresAt: new Date(session.exp * 1000).toISOString(),
+    /* The absolute cap, which no amount of activity extends. */
+    absoluteExpiresAt: new Date(session.hardExp * 1000).toISOString(),
+    idleTimeoutSeconds: config.session.idleSeconds,
   });
 });
 
@@ -352,6 +377,9 @@ router.get('/auth/status', (_req, res) => {
     codeTtlMinutes: Math.round(config.otp.ttlSeconds / 60),
     maxAttempts: config.otp.maxAttempts,
     sessionTtlHours: config.session.ttlSeconds / 3600,
+    /* The idle timeout, so the login page can tell the user what to expect before
+     * they are signed out mid-task and assume something broke. */
+    sessionIdleMinutes: config.session.idleSeconds / 60,
   });
 });
 

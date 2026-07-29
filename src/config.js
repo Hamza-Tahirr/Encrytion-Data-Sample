@@ -249,7 +249,29 @@ const config = Object.freeze({
   }),
 
   session: Object.freeze({
+    /* THE ABSOLUTE CAP. A session cannot outlive this no matter how active the
+     * user is - it is stamped once at login as `hardExp` and never extended. */
     ttlSeconds: positiveInt('SESSION_TTL_HOURS', 8) * 3600,
+
+    /* THE IDLE WINDOW. The session dies this long after the LAST request, which is
+     * the timeout people actually mean by "log me out when I walk away".
+     *
+     * Two timeouts rather than one, because they answer different questions and
+     * neither substitutes for the other:
+     *
+     *   * idle alone would let somebody who keeps a tab poking the server stay
+     *     signed in for weeks;
+     *   * absolute alone means an unattended, unlocked laptop stays signed in for
+     *     the full eight hours, which is the realistic threat for an application
+     *     holding candidates' personal data on a machine in an office.
+     *
+     * The token's `exp` slides forward on each authenticated request but is always
+     * clamped to `hardExp`, so the absolute cap wins. See src/crypto.js.
+     *
+     * Deliberately defaults to 5 minutes rather than to "off". A session timeout
+     * that has to be switched on is a session timeout that is off in production. */
+    idleSeconds: positiveInt('SESSION_IDLE_MINUTES', 5) * 60,
+
     /* Bump this number in the app vault to invalidate every existing session at once.
      * The escape hatch for stateless tokens: you cannot revoke one, but you can
      * revoke all of them, instantly, without a database. */

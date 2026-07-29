@@ -368,3 +368,34 @@ input.is-invalid {
 .card__footer p { margin: 0; }
 .card__footer a { color: var(--accent); text-decoration: none; }
 .card__footer a:hover { text-decoration: underline; }
+
+/* ---------------------------------------------------------------------------
+   INACTIVITY WARNING
+
+   Created by public/js/idle-timeout.js shortly before the session lapses. The
+   rules live here rather than in a style attribute because the Content-Security-
+   Policy in src/server.js sets style-src 'self' with no 'unsafe-inline' - an
+   inline style would be dropped and the banner would appear unstyled at exactly
+   the moment it most needs to be legible.
+
+   Fixed to the bottom rather than the top: the top of this page is the form's
+   own heading and result area, and a banner that pushed those down would move
+   the button out from under a cursor that is mid-click.
+   --------------------------------------------------------------------------- */
+.idle-warning {
+  position: fixed;
+  left: 50%;
+  bottom: 1.25rem;
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: min(34rem, calc(100vw - 2rem));
+  padding: .8rem 1.1rem;
+  border: 1px solid var(--error);
+  border-radius: 10px;
+  background: var(--error-soft);
+  color: var(--error);
+  font-size: .84rem;
+  line-height: 1.45;
+  text-align: center;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 12%);
+}

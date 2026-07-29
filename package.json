@@ -42,6 +42,7 @@
     "test:backup-roundtrip": "node scripts/vault-run.js --admin -- scripts/backup-roundtrip-test.js",
     "test:restore": "node scripts/restore-test.js",
     "test:security": "node scripts/security-test.js",
+    "test:session": "node scripts/session-timeout-test.js",
     "test:permissions": "node scripts/vault-run.js -- scripts/least-privilege-test.js",
     "test:rotation": "node scripts/rotate-key-test.js",
     "test:e2e": "node scripts/vault-run.js --admin -- scripts/e2e-test.js",

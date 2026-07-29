@@ -427,6 +427,15 @@ async function start() {
       );
     }
 
+    /* Both timeouts, printed together. An operator debugging "it keeps logging me
+     * out" needs to see the idle window, and one debugging "it never logs me out"
+     * needs to see that there IS one - a value only visible in .env gets forgotten
+     * by both. */
+    console.log(
+      `  sessions       : ${config.session.idleSeconds / 60} min idle timeout, ` +
+        `${config.session.ttlSeconds / 3600} h absolute cap, epoch ${config.session.epoch}`
+    );
+
     if (config.smtp.configured) {
       /* Check SMTP now rather than on the first login. A wrong password or a
        * blocked port otherwise shows up as a code that silently never arrives,

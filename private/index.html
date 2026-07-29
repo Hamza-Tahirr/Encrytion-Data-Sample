@@ -167,5 +167,12 @@
   </main>
 
   <script src="/js/form.js"></script>
+  <!--
+    Clears the screen after a period of inactivity. This is presentation only - the
+    session itself is expired by the server (SESSION_IDLE_MINUTES), which this file
+    cannot influence. It exists so an abandoned tab stops displaying a filled-in
+    form and a signed-in email address. See the header of the file.
+  -->
+  <script src="/js/idle-timeout.js"></script>
 </body>
 </html>

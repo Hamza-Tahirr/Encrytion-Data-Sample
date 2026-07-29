@@ -385,4 +385,27 @@
     .catch(() => {
       el.email.focus();
     });
+
+  /* ---------------------------------------------------------------------
+   *  "Why am I suddenly back here?"
+   *
+   * public/js/idle-timeout.js sends the browser to /login?timeout=1 once the
+   * inactivity window lapses. Without a word of explanation that looks like the
+   * application logged the user out at random, or worse like it lost their work
+   * for no reason - and the natural next step is to assume something is broken
+   * and report a bug.
+   *
+   * Read from location.search rather than from any server response: the flag is
+   * pure UI, it carries no authority, and treating it as a hint rather than as
+   * state means a hand-typed ?timeout=1 does nothing more than show a sentence.
+   * ------------------------------------------------------------------ */
+  try {
+    if (new URLSearchParams(window.location.search).get('timeout') === '1') {
+      el.emailError.textContent =
+        'You were signed out because of inactivity. Please sign in again.';
+    }
+  } catch {
+    /* URLSearchParams is everywhere this app runs, but a missing notice must never
+     * be the thing that stops the login page working. */
+  }
 })();
