@@ -25,6 +25,13 @@
 #  project ended up with 20 packages in the user's global Python 3.13 and no
 #  record of which ones it actually needed.
 #
+#  BOTH SCRIPTS NOW REFUSE THE GLOBAL INTERPRETER. They check
+#  `sys.prefix == sys.base_prefix` before importing anything and exit with the
+#  correct command if you are outside a virtual environment. That turns the old
+#  failure - a bare ModuleNotFoundError, whose obvious fix is the global install
+#  that caused the problem - into an instruction. The global interpreter has since
+#  been cleaned back to pip alone.
+#
 #  .venv/ is gitignored. Recreate it from this file; never commit it.
 # ---------------------------------------------------------------------------
 

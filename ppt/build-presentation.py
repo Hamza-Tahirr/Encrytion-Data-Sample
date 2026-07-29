@@ -23,8 +23,29 @@ and a fifth slide would be padding.
 """
 
 import os
+import sys
 
-from pptx import Presentation
+# ==========================================================================
+#  RUN THIS WITH THE PROJECT .venv, NOT THE GLOBAL INTERPRETER
+#
+#  Same guard, same reason as scripts/make-guide.py - see the longer note there.
+#  Without it this fails at the `from pptx import Presentation` line below with a
+#  bare ModuleNotFoundError, and the obvious fix is the global install that this
+#  project has already had to clean up once.
+# ==========================================================================
+if sys.prefix == sys.base_prefix:
+    sys.exit(
+        "\n  This is the GLOBAL Python interpreter.\n\n"
+        "  Run it with the project virtual environment instead:\n\n"
+        "      .venv\\Scripts\\python.exe ppt\\build-presentation.py      (Windows)\n"
+        "      .venv/bin/python ppt/build-presentation.py               (POSIX)\n\n"
+        "  If .venv does not exist yet:\n\n"
+        "      python -m venv .venv\n"
+        "      .venv\\Scripts\\python.exe -m pip install -r requirements.txt\n\n"
+        "  Do NOT `pip install python-pptx` to make this error go away.\n"
+    )
+
+from pptx import Presentation  # noqa: E402  - must follow the interpreter guard above
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN

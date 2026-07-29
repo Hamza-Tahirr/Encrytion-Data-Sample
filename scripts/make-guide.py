@@ -11,8 +11,42 @@ login code, or backup contents.
 
 import os
 import re
+import sys
 
-from docx import Document
+# ==========================================================================
+#  RUN THIS WITH THE PROJECT .venv, NOT THE GLOBAL INTERPRETER
+#
+#  This project's Python dependencies live in ./.venv and are deliberately NOT
+#  installed globally - global installs are what left twenty unrelated packages
+#  in the user's interpreter with no requirements.txt to explain any of them.
+#
+#  Without this check, running the file with the global python fails at the
+#  `from docx import Document` line below with a bare
+#
+#      ModuleNotFoundError: No module named 'docx'
+#
+#  and the obvious fix - `pip install python-docx` - is precisely the mistake,
+#  because it silently recreates the global install. So the guard fires first and
+#  names the correct command instead.
+#
+#  sys.prefix == sys.base_prefix is true only outside a virtual environment; both
+#  venv and virtualenv set the former to the environment root. It needs no
+#  dependency and no environment variable, so it cannot itself fail to import.
+# ==========================================================================
+if sys.prefix == sys.base_prefix:
+    sys.exit(
+        "\n  This is the GLOBAL Python interpreter.\n\n"
+        "  Run it with the project virtual environment instead:\n\n"
+        "      .venv\\Scripts\\python.exe scripts\\make-guide.py      (Windows)\n"
+        "      .venv/bin/python scripts/make-guide.py               (POSIX)\n\n"
+        "  If .venv does not exist yet:\n\n"
+        "      python -m venv .venv\n"
+        "      .venv\\Scripts\\python.exe -m pip install -r requirements.txt\n\n"
+        "  Do NOT `pip install python-docx` to make this error go away - that is\n"
+        "  the global install this check exists to prevent.\n"
+    )
+
+from docx import Document  # noqa: E402  - must follow the interpreter guard above
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
