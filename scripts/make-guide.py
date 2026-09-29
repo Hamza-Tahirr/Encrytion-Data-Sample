@@ -21,26 +21,10 @@ from docx.shared import Inches, Pt, RGBColor
 
 
 # ==========================================================================
-# Design system
+# Page and text styles
 # ==========================================================================
-# Resolved preset: compact_reference_guide
-#
-# Shared page tokens:
-#   US Letter, portrait; 1 in margins; 6.5 in / 9360 DXA content width
-#   header/footer distance 0.492 in
-#
-# Compact reference tokens:
-#   Calibri 11 pt; 6 pt after; 1.25 line spacing
-#   H1 16 pt, before 18, after 10
-#   H2 13 pt, before 14, after 7
-#   H3 12 pt, before 10, after 5
-#   list marker 0.187 in, text 0.375 in, hanging 0.188 in
-#   table indent 120 DXA; cell margins 80/80/120/120 DXA
-#
-# Named overrides:
-#   editorial_cover - a restrained centered cover for this long-form guide
-#   code_block      - Consolas 9 pt with neutral fill
-#   outcome_callout - restrained blue/green/amber/red operator notes
+# US Letter, 1 in margins (6.5 in / 9360 DXA content width). Calibri 11 pt body,
+# Consolas 9 pt code blocks, tinted callout boxes for notes and warnings.
 
 INK = RGBColor(0x0B, 0x25, 0x45)
 BODY_INK = RGBColor(0x1A, 0x1C, 0x21)

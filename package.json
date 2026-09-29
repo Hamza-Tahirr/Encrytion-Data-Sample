@@ -1,8 +1,9 @@
 {
   "name": "cv-collector",
   "version": "1.0.0",
-  "description": "Resume/CV collector - candidates submit first name, last name, email and upload their CV",
+  "description": "CV intake app with field-level AES-256 encryption, least-privilege MySQL access and a tamper-evident audit log",
   "main": "src/server.js",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "start": "node src/server.js",
