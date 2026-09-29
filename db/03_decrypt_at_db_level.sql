@@ -192,7 +192,7 @@ WHERE CAST(AES_DECRYPT(email_ct, @key, email_iv) AS CHAR CHARACTER SET utf8mb4)
 --
 --    then use it here:
 -- ---------------------------------------------------------------------------
--- SET @blind = '1855d8657be7b0d299bd6e916905686f6f3c5e2f5aef6ab46bb8e731e2638733';
+-- SET @blind = '<blind index printed by npm run db:show>';
 --
 -- SELECT id,
 --        CAST(AES_DECRYPT(email_ct, @key, email_iv) AS CHAR CHARACTER SET utf8mb4) AS email

@@ -297,7 +297,7 @@ function main() {
       'hamza@example.com  |  Karachi, Pakistan',
       '',
       'EXPERIENCE',
-      'Software Engineer, TMC Ltd  (2024 - present)',
+      'Software Engineer, Example Corp  (2024 - present)',
       '  - Built a CV collection system with Node.js and MySQL',
       '  - Designed a normalised schema with foreign key constraints',
       '',
@@ -314,7 +314,7 @@ function main() {
       'hamza@example.com | Karachi, Pakistan',
       '',
       'EXPERIENCE',
-      'Software Engineer, TMC Ltd (2024 - present)',
+      'Software Engineer, Example Corp (2024 - present)',
       'SKILLS',
       'JavaScript, Node.js, Express, MySQL',
     ]),
@@ -333,8 +333,8 @@ function main() {
       'UPDATED VERSION - July 2026',
       '',
       'EXPERIENCE',
-      'Senior Software Engineer, TMC Ltd  (2026 - present)',
-      'Software Engineer, TMC Ltd  (2024 - 2026)',
+      'Senior Software Engineer, Example Corp  (2026 - present)',
+      'Software Engineer, Example Corp  (2024 - 2026)',
     ]),
     'ACCEPTED (second version for the same email)'
   );

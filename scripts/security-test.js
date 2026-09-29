@@ -130,7 +130,7 @@ function fakeConfig(tempRoot, keys) {
       host: '127.0.0.1',
       port: 1,
       user: 'synthetic_app',
-      password: 'synthetic-not-a-real-credential',
+      password: crypto.randomBytes(16).toString('hex'),
       database: 'synthetic_cv',
       connectionLimit: 1,
     }),
