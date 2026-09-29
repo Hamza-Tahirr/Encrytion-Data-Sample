@@ -45,7 +45,6 @@
 
 'use strict';
 
-const crypto = require('node:crypto');
 const config = require('./config');
 const cryptoModule = require('./crypto');
 const otp = require('./otp');

@@ -19,7 +19,6 @@
 
 const mysql = require('mysql2/promise');
 const config = require('../src/config');
-const cryptoModule = require('../src/crypto');
 
 const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';

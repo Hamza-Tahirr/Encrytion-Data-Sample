@@ -9,7 +9,6 @@
 'use strict';
 
 const fsp = require('node:fs/promises');
-const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');

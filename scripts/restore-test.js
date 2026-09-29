@@ -14,7 +14,6 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
-const path = require('node:path');
 const zlib = require('node:zlib');
 
 const cryptoModule = require('../src/crypto');
@@ -22,13 +21,6 @@ const cryptoModule = require('../src/crypto');
 const RESTORE_PATH = require.resolve('./db-restore');
 const CONFIG_PATH = require.resolve('../src/config');
 const RESTORE_SOURCE = fs.readFileSync(RESTORE_PATH, 'utf8');
-
-const TABLES = Object.freeze([
-  'candidates',
-  'resumes',
-  'audit_log',
-  'audit_chain_head',
-]);
 
 function counts(overrides = {}) {
   return {
