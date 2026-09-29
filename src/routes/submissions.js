@@ -52,7 +52,7 @@ const multer = require('multer');
 const rateLimit = require('express-rate-limit');
 
 const config = require('../config');
-const { withTransaction } = require('../db');
+const { withTransaction, query } = require('../db');
 const { validateSubmission } = require('../validators');
 const { inspectResume, ALLOWED_EXTENSIONS } = require('../fileSignature');
 const storage = require('../storage');
@@ -569,7 +569,7 @@ router.post('/', submissionLimiter, handleUpload, async (req, res, next) => {
        * while a deleted file cannot be reconstructed without a backup. */
       if (!dataCommitted && err.transactionCommitUncertain) {
         try {
-          const rows = await db.query(
+          const rows = await query(
             'SELECT id FROM resumes WHERE stored_filename = ? LIMIT 1',
             [writtenFilename]
           );

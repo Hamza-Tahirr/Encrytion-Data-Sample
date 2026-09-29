@@ -978,7 +978,7 @@ main()
      * they can act on. */
     if (err.code === 'ECONNREFUSED') {
       console.error(`  Cannot reach MySQL at ${config.db.host}:${config.db.port}.`);
-      console.error('  Is the service running? Check the port - this project uses 3307, not 3306.');
+      console.error('  Is the service running? Check DB_PORT in .env (MySQL usually uses 3306).');
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`  MySQL refused the login for "${config.db.user}". Check DB_USER and`);
       console.error('  DB_PASSWORD in .env.');

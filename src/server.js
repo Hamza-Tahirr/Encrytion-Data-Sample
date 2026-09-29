@@ -400,12 +400,6 @@ async function start() {
     }
     console.log(`  audit chain    : verified (${auditState.entries} entries)`);
 
-    /* (c) Report the authentication state.
-     *
-     * Printed at startup, loudly, because a server that is running but that
-     * nobody can log into looks identical to a working one until you try. Better
-     * to say so before the first attempt than to let someone debug a login that
-     * was never configured. */
     /* (c) Refuse to start in production with the console fallback active.
      *
      * Deliberately before the port opens. Printing login codes to a log file is a
@@ -417,6 +411,8 @@ async function start() {
     console.log(`  encryption     : AES-256-CBC, key loaded, separated sub-keys derived`);
     console.log(`  admin panel    : REMOVED - no web endpoint returns decrypted data`);
 
+    /* Report the authentication state loudly: a server that is running but that
+     * nobody can log into looks identical to a working one until you try. */
     const accounts = config.auth.allowedHashes.length;
     if (accounts === 0) {
       console.log(`  login          : email code, but NO authorised accounts`);
@@ -444,45 +440,48 @@ async function start() {
       console.log(`  email          : not configured - codes go to THIS CONSOLE`);
     }
 
-    // (d) Only now open the port.
-    const server = app.listen(config.port, () => {
-      console.log(`\n  Open this      : http://localhost:${config.port}/`);
-      console.log(
-        `  ${DIM_ARROW} not signed in -> login page. signed in -> the CV form.`
-      );
-      console.log(`  Health check   : http://localhost:${config.port}/api/health`);
-      console.log(`\n  Read the data  : npm run db:show    (decrypted, local only)`);
-      console.log(`                   npm run db:raw     (the ciphertext)`);
-
-      if (config.auth.allowedHashes.length === 0) {
-        console.log(
-          `\n  ${'-'.repeat(66)}\n` +
-            `  NO ADDRESSES ARE AUTHORISED, so nobody can sign in - including you.\n` +
-            `  An empty allowlist fails CLOSED. It never means "allow everyone".\n` +
-            `\n` +
-            `  Fix:  npm run authorize -- your@email.com\n` +
-            `  ${'-'.repeat(66)}`
-        );
-      } else if (!config.smtp.configured) {
-        console.log(
-          `\n  ${'-'.repeat(66)}\n` +
-            `  NO EMAIL CONFIGURED - and login still works.\n` +
-            `\n` +
-            `  Enter your address at /login and the six-digit code will be\n` +
-            `  printed HERE, in this terminal, and appended to\n` +
-            `  logs/login-codes.enc (encrypted; ENCRYPTION_KEY required).\n` +
-            `\n` +
-            `  That is the development fallback. It refuses to run when\n` +
-            `  NODE_ENV=production, because a code in a log file means anyone\n` +
-            `  who can read that file can sign in.\n` +
-            `\n` +
-            `  To send real email instead: SETUP-EMAIL-LOGIN.md\n` +
-            `  ${'-'.repeat(66)}`
-        );
-      }
-
-      console.log(`\n  Press Ctrl+C to stop.\n`);
+    // (d) Only now open the port. Express 5 passes listen errors such as
+    // EADDRINUSE to the callback, so wait for it and let the catch below report.
+    const server = await new Promise((resolve, reject) => {
+      const httpServer = app.listen(config.port, (err) => (err ? reject(err) : resolve(httpServer)));
     });
+
+    console.log(`\n  Open this      : http://localhost:${config.port}/`);
+    console.log(
+      `  ${DIM_ARROW} not signed in -> login page. signed in -> the CV form.`
+    );
+    console.log(`  Health check   : http://localhost:${config.port}/api/health`);
+    console.log(`\n  Read the data  : npm run db:show    (decrypted, local only)`);
+    console.log(`                   npm run db:raw     (the ciphertext)`);
+
+    if (config.auth.allowedHashes.length === 0) {
+      console.log(
+        `\n  ${'-'.repeat(66)}\n` +
+          `  NO ADDRESSES ARE AUTHORISED, so nobody can sign in - including you.\n` +
+          `  An empty allowlist fails CLOSED. It never means "allow everyone".\n` +
+          `\n` +
+          `  Fix:  npm run authorize -- your@email.com\n` +
+          `  ${'-'.repeat(66)}`
+      );
+    } else if (!config.smtp.configured) {
+      console.log(
+        `\n  ${'-'.repeat(66)}\n` +
+          `  NO EMAIL CONFIGURED - and login still works.\n` +
+          `\n` +
+          `  Enter your address at /login and the six-digit code will be\n` +
+          `  printed HERE, in this terminal, and appended to\n` +
+          `  logs/login-codes.enc (encrypted; ENCRYPTION_KEY required).\n` +
+          `\n` +
+          `  That is the development fallback. It refuses to run when\n` +
+          `  NODE_ENV=production, because a code in a log file means anyone\n` +
+          `  who can read that file can sign in.\n` +
+          `\n` +
+          `  To send real email instead: SETUP-EMAIL-LOGIN.md\n` +
+          `  ${'-'.repeat(66)}`
+      );
+    }
+
+    console.log(`\n  Press Ctrl+C to stop.\n`);
 
     /* GRACEFUL SHUTDOWN.
      *
@@ -521,14 +520,14 @@ async function start() {
       console.error(`Could not reach MySQL at ${config.db.host}:${config.db.port}.`);
       console.error('Check:');
       console.error('  1. Is the MySQL service running?   (services.msc -> MySQL80)');
-      console.error(`  2. Is the port right? Yours is 3307, not the usual 3306.`);
+      console.error(`  2. Is the port right? DB_PORT is ${config.db.port}; MySQL usually uses 3306.`);
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`MySQL rejected the username or password for "${config.db.user}".`);
       console.error('Check DB_USER and DB_PASSWORD in your .env file.');
     } else if (err.code === 'ER_BAD_DB_ERROR') {
       console.error(`The database "${config.db.database}" does not exist yet.`);
       console.error('Create it by running:   npm run db:setup');
-    } else if (err.code === 'EACCES' || err.code === 'EPERM') {
+    } else if ((err.code === 'EACCES' || err.code === 'EPERM') && err.syscall !== 'listen') {
       console.error(`No permission to write to the uploads folder.`);
     } else if (err.code === 'EADDRINUSE') {
       console.error(`Port ${config.port} is already in use.`);

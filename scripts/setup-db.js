@@ -113,7 +113,7 @@ async function main() {
     if (err.code === 'ECONNREFUSED') {
       console.error(`Cannot reach MySQL at ${config.db.host}:${config.db.port}.`);
       console.error('  - Is the MySQL service running? Check services.msc for MySQL80.');
-      console.error('  - Is the port correct? This machine uses 3307, not 3306.');
+      console.error(`  - Is the port correct? DB_PORT is ${config.db.port}; MySQL usually uses 3306.`);
     } else if (err.code === 'ER_ACCESS_DENIED_ERROR') {
       console.error(`MySQL refused the admin login for "${admin.user}".`);
       console.error('  Check DB_ADMIN_USER and DB_ADMIN_PASSWORD in .env.admin.');
