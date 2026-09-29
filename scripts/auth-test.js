@@ -1118,7 +1118,7 @@ async function run() {
         {
           cwd: SOURCE_PROJECT_ROOT,
           encoding: 'utf8',
-          env: { ...process.env, NODE_ENV: 'production', SMTP_HOST: '' },
+          env: { ...process.env, NODE_ENV: 'production', SMTP_HOST: '', CV_TEST_PROJECT_ROOT: '' },
         }
       );
     } catch (err) {
